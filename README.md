@@ -4,6 +4,11 @@ Lightweight multi-label anime image tagger using a pretrained DINOv3 ViT backbon
 
 ---
 
+[Model weights](https://huggingface.co/realphongha/danbooru-tag-query)  
+[Try our models on Huggingface Space](https://huggingface.co/spaces/realphongha/DanbooruTagQuery)
+
+---
+
 ## Architecture
 
 Image → ViT backbone (DINOv3) → patch tokens → cross-attention → per-tag logits.
