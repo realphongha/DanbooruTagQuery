@@ -1,2 +1,3 @@
-- [ ] Try KD + Transfer Learning to smaller models.
+- [ ] Care more about the data (de-duplication, remove noise, etc.). Current data cleaning pipeline is too basic?
+- [ ] Try KD + Transfer Learning from L16 => B16/S16 models.
 - [ ] Another self-attention block for the head => more semantic for the tags.
