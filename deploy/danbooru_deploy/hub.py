@@ -42,14 +42,20 @@ def discover_model_variants(
         hf = _import_hf_hub()
         api = hf.HfApi()
         siblings = api.list_repo_files(hf_repo, repo_type="model")
-        variants: set[str] = set()
+        onnx_dirs: set[str] = set()
+        tagger_dirs: set[str] = set()
         for path in siblings:
-            # Only real tagger variants count (models/<v>/model.onnx) —
-            # auxiliary dirs like models/danbooru_tag_generator/ are ignored.
             parts = path.split("/")
-            if len(parts) == 3 and parts[0] == models_dir and parts[2] == "model.onnx" and parts[1]:
-                variants.add(parts[1])
-        return sorted(variants, reverse=True)
+            if len(parts) == 3 and parts[0] == models_dir and parts[1]:
+                if parts[2] == "model.onnx":
+                    onnx_dirs.add(parts[1])
+                elif parts[2] == "tag_to_id.json":
+                    tagger_dirs.add(parts[1])
+        # Only real tagger variants count: they ship BOTH model.onnx and
+        # tag_to_id.json (Predictor requires the tag map). Auxiliary dirs
+        # like models/danbooru_tag_generator/ have a model.onnx but no
+        # tag map, so they are ignored here (fetched via download_generator).
+        return sorted(onnx_dirs & tagger_dirs, reverse=True)
     except Exception as exc:
         print(f"Warning: could not discover models on hub: {exc}")
         return []
