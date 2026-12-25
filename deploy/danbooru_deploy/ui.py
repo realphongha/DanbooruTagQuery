@@ -60,6 +60,7 @@ def build_app(
     model_choices: list[str] | None = None,
     get_model_predict_fn=None,
     hf_repo: str | None = None,
+    generator=None,
 ):
     """Build Gradio app.
 
@@ -87,8 +88,8 @@ def build_app(
     }
 
     css = """
-    #csv-wrap { position: relative; }
-    #copy-csv-btn { position: absolute; top: 4px; right: 4px; z-index: 10;
+    #csv-wrap, #compl-wrap { position: relative; }
+    #copy-csv-btn, #copy-compl-btn { position: absolute; top: 4px; right: 4px; z-index: 10;
                     min-width: 0; padding: 0 6px; height: 24px;
                     font-size: 13px; line-height: 24px; }
 
@@ -190,6 +191,31 @@ def build_app(
                 scale=3,
             )
         tag_query_output = gr.HTML(label="Results")
+
+        # ── Danbooru Tag Generator ──
+        gr.Markdown("### 🧩 Danbooru Tag Generator")
+        if generator is None:
+            gr.Markdown("<i>Tag Generator model not loaded on this deployment.</i>")
+            compl_seed = compl_generated = compl_suggest = None
+            compl_temp = compl_topk = compl_topp = compl_thr = None
+            use_seed_btn = complete_btn = None
+        else:
+            compl_seed = gr.Textbox(
+                label="Seed tags", lines=2,
+                placeholder="1girl, blonde_hair, school_uniform, …",
+            )
+            with gr.Row():
+                use_seed_btn = gr.Button("⇱ Use analyzed tags as seed", scale=1)
+                complete_btn = gr.Button("✨ Complete tags", variant="primary", scale=1)
+            with gr.Row():
+                compl_temp = gr.Slider(label="Temperature", value=0.9, minimum=0.0, maximum=2.0, step=0.05)
+                compl_topk = gr.Number(label="Top-K (0 = off)", value=20, minimum=0, step=1)
+                compl_topp = gr.Slider(label="Top-P (1 = off)", value=1.0, minimum=0.0, maximum=1.0, step=0.05)
+                compl_thr = gr.Number(label="Max new tags", value=40, minimum=0, step=1)
+            with gr.Column(elem_id="compl-wrap"):
+                compl_generated = gr.Textbox(label="Completed set", lines=3, elem_id="compl-text")
+                copy_compl_btn = gr.Button("📋 Copy", elem_id="copy-compl-btn")
+            compl_suggest = gr.HTML(label="Top suggestions")
 
         def refresh_results(
             _top_k, _min_score, _sort_by, _use_underscore, _categories,
@@ -348,6 +374,59 @@ def build_app(
             outputs=[tag_query_output],
         )
 
+        # ── generator callbacks ──
+        if generator is not None:
+            def _parse_seed(text):
+                if not text:
+                    return []
+                parts = text.split(',') if ',' in text else text.split()
+                return [p.strip().lower().replace(' ', '_') for p in parts if p.strip()]
+
+            def on_use_seed(_min_score, _top_k):
+                meta = state.get('tag_metadata')
+                if not meta:
+                    return ''
+                items = sorted(meta.items(), key=lambda kv: kv[1]['score'], reverse=True)
+                items = [(t, m) for t, m in items if m['score'] >= _min_score]
+                if _top_k and _top_k > 0:
+                    items = items[:int(_top_k)]
+                return ', '.join(t for t, _ in items)
+
+            use_seed_btn.click(
+                fn=on_use_seed, inputs=[min_score, top_k], outputs=[compl_seed])
+
+            def on_complete(seed_text, temp, topk, topp, max_new):
+                # Pure seed -> completion. The image/tagger never influences
+                # generation (no reranking, no conditioning).
+                seed = _parse_seed(seed_text)
+                if not seed:
+                    return '', '<i>No seed tags.</i>'
+                gen = generator.generate(
+                    seed, temperature=float(temp),
+                    top_k=int(topk) if topk else None,
+                    top_p=None if topp >= 1.0 else float(topp),
+                    max_new=int(max_new) if max_new else 40)
+                rows = []
+                for tag, score in generator.next_topk(seed, 20):
+                    link = (f'<a href="https://danbooru.donmai.us/posts?tags={tag}"'
+                            f' target="_blank">{tag}</a>')
+                    rows.append(f'<tr><td>{link}</td>'
+                                f'<td style="text-align:right">{score:.4f}</td>'
+                                f"<td><code>{get_category_name(state['cat_map'], tag)}</code></td></tr>")
+                html = ('<table style="width:100%"><thead><tr><th>Tag</th>'
+                        '<th style="text-align:right">Score</th><th>Category</th></tr></thead>'
+                        f'<tbody>{"".join(rows)}</tbody></table>')
+                return ', '.join(seed + gen), html
+
+            complete_btn.click(
+                fn=on_complete,
+                inputs=[compl_seed, compl_temp, compl_topk, compl_topp, compl_thr],
+                outputs=[compl_generated, compl_suggest],
+            )
+            copy_compl_btn.click(
+                fn=lambda: None, inputs=[], outputs=[],
+                js="""() => { const tb = document.querySelector('#compl-text textarea'); if (tb) { navigator.clipboard.writeText(tb.value); } }""")
+
         # copy button JS
         copy_btn.click(
             fn=lambda: None,
@@ -403,6 +482,7 @@ def launch(
     model_choices: list[str] | None = None,
     get_model_predict_fn=None,
     hf_repo: str | None = None,
+    generator=None,
     **kwargs,
 ):
     """Launch Gradio UI with a predict function and category map."""
@@ -412,5 +492,6 @@ def launch(
         model_choices=model_choices,
         get_model_predict_fn=get_model_predict_fn,
         hf_repo=hf_repo,
+        generator=generator,
     )
     app.launch(share=share, **kwargs)

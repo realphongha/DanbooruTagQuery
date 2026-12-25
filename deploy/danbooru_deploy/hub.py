@@ -44,10 +44,11 @@ def discover_model_variants(
         siblings = api.list_repo_files(hf_repo, repo_type="model")
         variants: set[str] = set()
         for path in siblings:
-            if path.startswith(f"{models_dir}/") and "/" in path[len(models_dir) + 1:]:
-                variant = path.split("/")[1]
-                if variant:
-                    variants.add(variant)
+            # Only real tagger variants count (models/<v>/model.onnx) —
+            # auxiliary dirs like models/danbooru_tag_generator/ are ignored.
+            parts = path.split("/")
+            if len(parts) == 3 and parts[0] == models_dir and parts[2] == "model.onnx" and parts[1]:
+                variants.add(parts[1])
         return sorted(variants, reverse=True)
     except Exception as exc:
         print(f"Warning: could not discover models on hub: {exc}")
@@ -81,6 +82,20 @@ def download_model_variant(
         except Exception:
             pass  # optional — missing is fine
     return Path(onnx_path)
+
+
+def download_generator(
+    hf_repo: str = HF_REPO, subdir: str = "models/danbooru_tag_generator",
+) -> Path:
+    """Download the Danbooru Tag Generator artifact; return its local dir."""
+    hf = _import_hf_hub()
+    matrix = hf.hf_hub_download(repo_id=hf_repo, filename=f"{subdir}/model.onnx", repo_type="model")
+    for name in ("vocab.json", "meta.json"):
+        try:
+            hf.hf_hub_download(repo_id=hf_repo, filename=f"{subdir}/{name}", repo_type="model")
+        except Exception:
+            pass
+    return Path(matrix).parent
 
 
 def resolve_checkpoint(

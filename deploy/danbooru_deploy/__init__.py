@@ -16,6 +16,7 @@ from .core import (
     resolve_model_dir,
 )
 from .cli import main
+from .generator import DanbooruTagGenerator
 from .ui import build_app, enrich_tags, format_tag, launch
 
 # Optional hub integration (offline-safe)
@@ -28,6 +29,7 @@ from .hub import (
 __all__ = [
     "CATEGORY_MAP",
     "Predictor",
+    "DanbooruTagGenerator",
     "build_app",
     "download_model_variant",
     "discover_model_variants",

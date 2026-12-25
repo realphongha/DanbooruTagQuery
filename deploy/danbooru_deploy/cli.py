@@ -84,6 +84,8 @@ def main(argv=None, *, use_cuda="auto", host=None, port=None):
     parser.add_argument("--no-ui", action="store_true", help="Force CLI mode (requires image)")
     parser.add_argument("--cpu", action="store_true", help="Force CPU execution")
     parser.add_argument("--share", action="store_true", help="Public Gradio share link")
+    parser.add_argument("--generator-dir", default=None,
+                        help="Danbooru Tag Generator artifact dir (default: $GENERATOR_DIR or ./models/danbooru_tag_generator)")
     args = parser.parse_args(argv)
 
     cuda = _resolve_use_cuda(use_cuda)
@@ -154,6 +156,30 @@ def main(argv=None, *, use_cuda="auto", host=None, port=None):
 
     predict_fn, predictor = _make_predict_fn(ckpt, cuda)
 
+    # ── optional Danbooru Tag Generator ──
+    generator = None
+    try:
+        from .generator import DanbooruTagGenerator
+        _cands = [args.generator_dir, os.environ.get("GENERATOR_DIR"),
+                  "models/danbooru_tag_generator",
+                  str(Path(__file__).resolve().parents[2] / "models" / "danbooru_tag_generator")]
+        for _cand in _cands:
+            if _cand and (Path(_cand) / "model.onnx").exists():
+                generator = DanbooruTagGenerator.load(_cand)
+                print(f"Loaded Danbooru Tag Generator from {_cand}")
+                break
+        if generator is None:
+            try:
+                from .hub import download_generator, hf_available
+                if hf_available():
+                    _dir = download_generator()
+                    generator = DanbooruTagGenerator.load(_dir)
+                    print(f"Loaded Danbooru Tag Generator from HF hub: {_dir}")
+            except Exception as exc:
+                print(f"Generator hub fallback skipped ({exc})")
+    except Exception as exc:
+        print(f"Warning: generator not loaded ({exc})")
+
     get_model_predict_fn = None
     if variants:
         def get_model_predict_fn(variant_name: str):
@@ -168,6 +194,7 @@ def main(argv=None, *, use_cuda="auto", host=None, port=None):
         model_choices=variants or None,
         get_model_predict_fn=get_model_predict_fn,
         hf_repo="realphongha/danbooru-tag-query",
+        generator=generator,
     )
 
     h = host or os.environ.get("GRADIO_SERVER_NAME") or os.environ.get("HOST")
