@@ -9,6 +9,7 @@ data/*
 failed_downloads.csv
 
 # Pi
+.pi/
 .pi-subagents/
 
 # Byte-compiled / optimized / DLL files
