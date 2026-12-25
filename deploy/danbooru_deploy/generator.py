@@ -12,13 +12,22 @@ import numpy as np
 
 
 class DanbooruTagGenerator:
-    def __init__(self, session, vocab, eos, pad, bos):
+    def __init__(self, session, vocab, eos, pad, bos, meta=None, model_dir=None):
         self.session = session
         self.vocab = vocab
         self.id2tag = {i: t for t, i in vocab.items()}
         self.eos, self.pad, self.bos = eos, pad, bos
         self._inp = session.get_inputs()[0].name
         self._out = session.get_outputs()[0].name
+        self.meta = dict(meta or {})
+        self.model_dir = Path(model_dir) if model_dir else None
+        self.variant = self.model_dir.name if self.model_dir else None
+        # Sampling presets ship with the artifact (meta.json "inference" block)
+        # so they can be retuned without a code change.
+        inference = self.meta.get("inference", {}) or {}
+        self.presets: dict = inference.get("presets", {}) or {}
+        self.default_preset = inference.get("default") or next(iter(self.presets), None)
+        self.default_params = inference.get("defaults", {}) or {}
 
     @classmethod
     def load(cls, model_dir, use_cuda=False):
@@ -26,12 +35,12 @@ class DanbooruTagGenerator:
         d = Path(model_dir)
         providers = ["CUDAExecutionProvider", "CPUExecutionProvider"] if use_cuda else ["CPUExecutionProvider"]
         session = ort.InferenceSession(str(d / "model.onnx"), providers=providers)
-        vocab = json.loads((d / "vocab.json").read_text())
-        meta = json.loads((d / "meta.json").read_text()) if (d / "meta.json").exists() else {}
+        vocab = json.loads((d / "vocab.json").read_text(encoding="utf-8"))
+        meta = json.loads((d / "meta.json").read_text(encoding="utf-8")) if (d / "meta.json").exists() else {}
         eos = int(meta.get("eos", len(vocab)))
         pad = int(meta.get("pad", len(vocab) + 1))
         bos = int(meta.get("bos", len(vocab) + 2))
-        return cls(session, vocab, eos, pad, bos)
+        return cls(session, vocab, eos, pad, bos, meta=meta, model_dir=d)
 
     def _logits(self, seq_ids):
         x = np.array([seq_ids], dtype=np.int64)

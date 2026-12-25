@@ -38,6 +38,16 @@ def discover_model_variants(
 
     Returns [] when the hub extra is unavailable or the repo cannot be listed.
     """
+    onnx_dirs, tagger_dirs = _discover_model_dirs(hf_repo, models_dir)
+    # Only real tagger variants count: they ship BOTH model.onnx and
+    # tag_to_id.json (Predictor requires the tag map). Auxiliary dirs
+    # like models/DanbooruTagGenerator_15M/ have a model.onnx but
+    # no tag map, so they are ignored here (see discover_generator_variants).
+    return sorted(onnx_dirs & tagger_dirs, reverse=True)
+
+
+def _discover_model_dirs(hf_repo: str, models_dir: str) -> tuple[set[str], set[str]]:
+    """Return (dirs with model.onnx, dirs with tag_to_id.json) under models/."""
     try:
         hf = _import_hf_hub()
         api = hf.HfApi()
@@ -51,14 +61,22 @@ def discover_model_variants(
                     onnx_dirs.add(parts[1])
                 elif parts[2] == "tag_to_id.json":
                     tagger_dirs.add(parts[1])
-        # Only real tagger variants count: they ship BOTH model.onnx and
-        # tag_to_id.json (Predictor requires the tag map). Auxiliary dirs
-        # like models/danbooru_tag_generator/ have a model.onnx but no
-        # tag map, so they are ignored here (fetched via download_generator).
-        return sorted(onnx_dirs & tagger_dirs, reverse=True)
+        return onnx_dirs, tagger_dirs
     except Exception as exc:
         print(f"Warning: could not discover models on hub: {exc}")
-        return []
+        return set(), set()
+
+
+def discover_generator_variants(
+    hf_repo: str = HF_REPO, models_dir: str = MODELS_DIR
+) -> list[str]:
+    """List Danbooru Tag Generator variants on the hub.
+
+    Generator artifacts have model.onnx (and vocab.json) but no
+    tag_to_id.json — exactly the complement of the tagger filter.
+    """
+    onnx_dirs, tagger_dirs = _discover_model_dirs(hf_repo, models_dir)
+    return sorted(onnx_dirs - tagger_dirs, reverse=True)
 
 
 def download_model_variant(
@@ -91,7 +109,7 @@ def download_model_variant(
 
 
 def download_generator(
-    hf_repo: str = HF_REPO, subdir: str = "models/danbooru_tag_generator",
+    hf_repo: str = HF_REPO, subdir: str = "models/DanbooruTagGenerator_15M",
 ) -> Path:
     """Download the Danbooru Tag Generator artifact; return its local dir."""
     hf = _import_hf_hub()

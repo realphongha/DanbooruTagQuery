@@ -34,6 +34,31 @@ except ImportError:
 DEFAULT_TOP_K = None
 DEFAULT_MIN_SCORE = 0.2
 
+# Fallback sampling presets if the artifact's meta.json has no "inference"
+# block. Shipped artifacts carry their own (measured) presets there.
+FALLBACK_PRESETS = {
+    "balanced": {
+        "label": "⚖️ Balanced (default)", "temperature": 0.9, "top_k": 20, "top_p": None,
+        "description": "**Balanced** — the knee point: best accuracy/length trade-off (val F1 0.331, ~17 tags added). Start here.",
+    },
+    "accurate": {
+        "label": "🎯 Most accurate (max F1)", "temperature": 1.5, "top_k": 20, "top_p": None,
+        "description": "**Most accurate** — highest hidden-tag F1 in the sweep (0.337), but longer sets (~21 tags) and lower precision (~0.45).",
+    },
+    "conservative": {
+        "label": "🛡️ Conservative (greedy)", "temperature": 0.0, "top_k": None, "top_p": None,
+        "description": "**Conservative** — deterministic greedy completion: highest precision (0.65), shortest safe set, same result every run (F1 0.292).",
+    },
+    "creative": {
+        "label": "🎨 Creative", "temperature": 0.7, "top_k": None, "top_p": None,
+        "description": "**Creative** — no top-k truncation: genuinely different completions each run (Jaccard 0.27) while F1 stays at greedy level (0.292). Best for inspiration and alternates.",
+    },
+    "wild": {
+        "label": "🌪️ Wild (chaos)", "temperature": 1.5, "top_k": None, "top_p": None,
+        "description": "**Wild** — maximum chaos: sets balloon to the length cap and F1 collapses (0.08). Brainstorming only; expect garbage tags.",
+    },
+}
+
 _CATEGORY_NAMES = sorted(CATEGORY_MAP.values())
 
 
@@ -61,6 +86,9 @@ def build_app(
     get_model_predict_fn=None,
     hf_repo: str | None = None,
     generator=None,
+    generator_variants: list[str] | None = None,
+    get_generator_fn=None,
+    generator_variant: str | None = None,
 ):
     """Build Gradio app.
 
@@ -198,8 +226,67 @@ def build_app(
             gr.Markdown("<i>Tag Generator model not loaded on this deployment.</i>")
             compl_seed = compl_generated = compl_suggest = None
             compl_temp = compl_topk = compl_topp = compl_thr = None
+            compl_variant = compl_preset = compl_preset_desc = compl_gen_status = None
             use_seed_btn = complete_btn = None
+            gen_state = {"gen": None}
         else:
+            def _presets_for(gen):
+                return getattr(gen, "presets", None) or FALLBACK_PRESETS
+
+            def _preset_desc(gen, name):
+                return _presets_for(gen).get(name, {}).get("description", "")
+
+            def _preset_slider_values(gen, name):
+                p = _presets_for(gen).get(name, {})
+                return (float(p.get("temperature", 0.9)),
+                        float(p.get("top_k") or 0),
+                        1.0 if p.get("top_p") is None else float(p.get("top_p")))
+
+            def _default_preset_for(gen):
+                presets = _presets_for(gen)
+                d = getattr(gen, "default_preset", None)
+                return d if d in presets else next(iter(presets), None)
+
+            gen_state = {"gen": generator}
+            _presets = _presets_for(generator)
+            _def_preset = _default_preset_for(generator)
+            _def_temp, _def_topk, _def_topp = _preset_slider_values(generator, _def_preset)
+            _variant_choices = list(generator_variants or [])
+            _cur_variant = (generator_variant or getattr(generator, "variant", None)
+                            or (_variant_choices[0] if _variant_choices else None))
+            if _cur_variant and _cur_variant not in _variant_choices:
+                _variant_choices = [_cur_variant] + _variant_choices
+            gr.Markdown(
+                "**What is this?** A tiny 15M-parameter GPT trained on Danbooru tag *sets* "
+                "(11,424 tags, order-free). Give it seed tags and it autoregressively "
+                "completes the set until it decides the set is finished. It **never sees your "
+                "image** — the tagger above is not involved — so completion depends only on "
+                "the seeds.\n\n"
+                "**What can you do with it?** Fill in tags an artist/image likely has but the "
+                "tagger missed, brainstorm alternate tags for a prompt, or explore several "
+                "completions of the same seed (re-run with sampling presets below — each run "
+                "can differ).\n\n"
+                "**Presets** ship with the model (`meta.json`) and come from a val-set sweep "
+                "(F1 vs hidden tags + sample diversity). Temperature mainly buys *length*; "
+                "removing Top-K buys *wildness*. Tweak the sliders after picking a preset to "
+                "customize."
+            )
+            with gr.Row():
+                compl_variant = gr.Dropdown(
+                    label="Generator model",
+                    choices=_variant_choices,
+                    value=_cur_variant,
+                    interactive=bool(get_generator_fn),
+                    scale=1,
+                )
+                compl_preset = gr.Dropdown(
+                    label="Sampling preset",
+                    choices=[(p.get("label", k), k) for k, p in _presets.items()],
+                    value=_def_preset,
+                    scale=1,
+                )
+            compl_gen_status = gr.Markdown("")
+            compl_preset_desc = gr.Markdown(f"<i>{_preset_desc(generator, _def_preset)}</i>")
             compl_seed = gr.Textbox(
                 label="Seed tags", lines=2,
                 placeholder="1girl, blonde_hair, school_uniform, …",
@@ -208,9 +295,9 @@ def build_app(
                 use_seed_btn = gr.Button("⇱ Use analyzed tags as seed", scale=1)
                 complete_btn = gr.Button("✨ Complete tags", variant="primary", scale=1)
             with gr.Row():
-                compl_temp = gr.Slider(label="Temperature", value=0.9, minimum=0.0, maximum=2.0, step=0.05)
-                compl_topk = gr.Number(label="Top-K (0 = off)", value=20, minimum=0, step=1)
-                compl_topp = gr.Slider(label="Top-P (1 = off)", value=1.0, minimum=0.0, maximum=1.0, step=0.05)
+                compl_temp = gr.Slider(label="Temperature", value=_def_temp, minimum=0.0, maximum=2.0, step=0.05)
+                compl_topk = gr.Number(label="Top-K (0 = off)", value=_def_topk, minimum=0, step=1)
+                compl_topp = gr.Slider(label="Top-P (1 = off)", value=_def_topp, minimum=0.0, maximum=1.0, step=0.05)
                 compl_thr = gr.Number(label="Max new tags", value=40, minimum=0, step=1)
             with gr.Column(elem_id="compl-wrap"):
                 compl_generated = gr.Textbox(label="Completed set", lines=3, elem_id="compl-text")
@@ -395,19 +482,57 @@ def build_app(
             use_seed_btn.click(
                 fn=on_use_seed, inputs=[min_score, top_k], outputs=[compl_seed])
 
+            def on_preset_change(name):
+                gen = gen_state.get("gen")
+                if gen is None or not name:
+                    return 0.9, 20, 1.0, ""
+                t, k, p = _preset_slider_values(gen, name)
+                return t, k, p, _preset_desc(gen, name)
+
+            compl_preset.change(
+                fn=on_preset_change, inputs=[compl_preset],
+                outputs=[compl_temp, compl_topk, compl_topp, compl_preset_desc])
+
+            def on_variant_change(variant, preset_name, temp, topk, topp):
+                gen = gen_state.get("gen")
+                if not variant or get_generator_fn is None:
+                    return (gr.Dropdown(value=preset_name), temp, topk, topp,
+                            _preset_desc(gen, preset_name) if gen else "", "")
+                try:
+                    new_gen = get_generator_fn(variant)
+                except Exception as exc:
+                    return (gr.Dropdown(value=preset_name), temp, topk, topp,
+                            _preset_desc(gen, preset_name) if gen else "",
+                            f"⚠️ Failed to load {variant}: {exc}")
+                gen_state["gen"] = new_gen
+                presets = _presets_for(new_gen)
+                dname = _default_preset_for(new_gen)
+                t, k, p = _preset_slider_values(new_gen, dname)
+                choices = [(pr.get("label", kk), kk) for kk, pr in presets.items()]
+                return (gr.Dropdown(choices=choices, value=dname), t, k, p,
+                        _preset_desc(new_gen, dname),
+                        f"✅ Loaded generator **{variant}**")
+
+            compl_variant.change(
+                fn=on_variant_change,
+                inputs=[compl_variant, compl_preset, compl_temp, compl_topk, compl_topp],
+                outputs=[compl_preset, compl_temp, compl_topk, compl_topp,
+                         compl_preset_desc, compl_gen_status])
+
             def on_complete(seed_text, temp, topk, topp, max_new):
                 # Pure seed -> completion. The image/tagger never influences
                 # generation (no reranking, no conditioning).
+                gen_obj = gen_state.get("gen")
                 seed = _parse_seed(seed_text)
-                if not seed:
+                if not seed or gen_obj is None:
                     return '', '<i>No seed tags.</i>'
-                gen = generator.generate(
+                gen = gen_obj.generate(
                     seed, temperature=float(temp),
                     top_k=int(topk) if topk else None,
                     top_p=None if topp >= 1.0 else float(topp),
                     max_new=int(max_new) if max_new else 40)
                 rows = []
-                for tag, score in generator.next_topk(seed, 20):
+                for tag, score in gen_obj.next_topk(seed, 20):
                     link = (f'<a href="https://danbooru.donmai.us/posts?tags={tag}"'
                             f' target="_blank">{tag}</a>')
                     rows.append(f'<tr><td>{link}</td>'
