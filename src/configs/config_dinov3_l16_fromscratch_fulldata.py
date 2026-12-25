@@ -1,6 +1,9 @@
-"""DINOv3 L/16 from-scratch on the full ~1M dataset.
+"""DINOv3 L/16 fine-tune on the full ~1M dataset.
 
-Mirrors the TrainConfig() defaults exactly — this is the reference config for
+Pretrained DINOv3 backbone (timm pretrained=True, backbone LR x0.1);
+tag-query head trained from scratch. 'Fromscratch' in the filename means
+no prior tagger checkpoint transfer/KD (checkpoint=""), not a random-init
+backbone. Mirrors TrainConfig() defaults exactly — reference config for
 the current pipeline (kept so experiments stay reproducible).
 """
 

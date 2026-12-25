@@ -104,7 +104,7 @@ uv run python -m src.train --config src/configs/config_dinov3_l16_fromscratch_fu
 
 | Config | Purpose |
 |---|---|
-| `config_dinov3_l16_fromscratch_fulldata.py` | Reference: DINOv3 L/16 from scratch, full dataset (mirrors defaults) |
+| `config_dinov3_l16_fromscratch_fulldata.py` | Reference: DINOv3 L/16 fine-tune (pretrained backbone, head from scratch; filename = no prior tagger checkpoint), full dataset (mirrors defaults) |
 | `config_dinov3_l16_to_b16_transfer.py` | Transfer: B/16 student reusing the trained L/16 head via a projector |
 | `config_dinov3_b16_kd.py` | Knowledge distillation: B/16 student trained against the frozen L/16 teacher |
 | `config_dinov3_l16_to_s16_transfer_kd_litedata.py` | Transfer + KD on lite data: S/16 student reusing L/16 head AND distilling from frozen L/16 teacher |
