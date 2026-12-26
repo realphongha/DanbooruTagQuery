@@ -211,13 +211,15 @@ def build_app(
                 )
 
         # ── outputs ──
+        # Comma-separated first: Gradio lazily renders unvisited tabs, so a
+        # non-first default tab shows nothing on the first Analyze update.
         with gr.Tabs():
-            with gr.TabItem("📋 Tag list"):
-                tag_table = gr.HTML(label="Tags")
             with gr.TabItem("📝 Comma-separated"):
                 with gr.Column(elem_id="csv-wrap"):
                     tag_string = gr.Textbox(label="Tags", lines=6, elem_id="csv-text")
                     copy_btn = gr.Button("📋", elem_id="copy-csv-btn")
+            with gr.TabItem("📋 Tag list"):
+                tag_table = gr.HTML(label="Tags")
 
         # ── status row ──
         with gr.Row():
@@ -238,7 +240,7 @@ def build_app(
         if generator is None:
             gr.Markdown("<i>Tag Generator model not loaded on this deployment.</i>")
             compl_seed = compl_generated = compl_suggest = None
-            compl_blacklist = compl_blacklist_on = compl_ignored_status = compl_ignored_status_inner = None
+            compl_blacklist = compl_blacklist_on = compl_ignored_status_inner = None
             compl_flood_thr = compl_flood_hops = None
             compl_temp = compl_topk = compl_topp = compl_thr = None
             compl_variant = compl_preset = compl_preset_desc = compl_gen_status = None
@@ -284,10 +286,7 @@ def build_app(
                 "**Presets** ship with the model (`meta.json`) and come from a val-set sweep "
                 "(F1 vs hidden tags + sample diversity). Temperature mainly buys *length*; "
                 "removing Top-K buys *wildness*. Tweak the sliders after picking a preset to "
-                "customize. The 🙈 Ignored tags box hides tags you never want "
-                "generated (quality junk, censored, guro…) — they're masked "
-                "during sampling, stripped from seeds, and each generation "
-                "reports what it suppressed."
+                "customize."
             )
             with gr.Row():
                 compl_variant = gr.Dropdown(
@@ -318,10 +317,15 @@ def build_app(
                 compl_topp = gr.Slider(label="Top-P (1 = off)", value=_def_topp, minimum=0.0, maximum=1.0, step=0.05)
                 compl_thr = gr.Number(label="Max new tags", value=40, minimum=0, step=1)
             with gr.Accordion("🙈 Ignored tags (blacklist)", open=False):
+                gr.Markdown(
+                    "The 🙈 Ignored tags box hides tags you never want generated "
+                    "(quality junk, censored, guro…) — they're masked during "
+                    "sampling, stripped from seeds, and each generation reports "
+                    "what it suppressed.")
                 compl_blacklist_on = gr.Checkbox(
                     label="Enable blacklist", value=True)
                 compl_blacklist = gr.Textbox(
-                    label="Ignored tags",
+                    label="Ignored tags (comma-separated)",
                     lines=2,
                     value=DEFAULT_BLACKLIST_TEXT,
                     info="Comma-separated seed tags, expanded via embedding floodfill "
@@ -335,7 +339,6 @@ def build_app(
                     compl_flood_hops = gr.Number(
                         label="Hops", minimum=1, maximum=3, step=1, value=2, scale=1)
                 compl_ignored_status_inner = gr.Markdown("")
-            compl_ignored_status = gr.Markdown("")
             with gr.Column(elem_id="compl-wrap"):
                 compl_generated = gr.Textbox(label="Completed set", lines=3, elem_id="compl-text")
                 copy_compl_btn = gr.Button("📋 Copy", elem_id="copy-compl-btn")
@@ -583,7 +586,7 @@ def build_app(
                 gen_obj = gen_state.get("gen")
                 seed = _parse_seed(seed_text)
                 if not seed or gen_obj is None:
-                    return '', '<i>No seed tags.</i>', "", ""
+                    return '', '<i>No seed tags.</i>', ""
                 terms = _parse_seed(blacklist_text) if blacklist_on else []
                 blocked_exact = {t for t in terms if t in gen_obj.vocab}
                 if blacklist_on:
@@ -618,14 +621,13 @@ def build_app(
                         '<th style="text-align:right">Score</th><th>Category</th></tr></thead>'
                         f'<tbody>{"".join(rows)}</tbody></table>')
                 _msg = _ignored_report(gen_obj, blocked, flood_added, flood_label)
-                return (', '.join(eff_seed + gen), html, _msg, _msg)
+                return (', '.join(eff_seed + gen), html, _msg)
 
             complete_btn.click(
                 fn=on_complete,
                 inputs=[compl_seed, compl_blacklist_on, compl_blacklist, compl_flood_thr,
                         compl_flood_hops, compl_temp, compl_topk, compl_topp, compl_thr],
-                outputs=[compl_generated, compl_suggest, compl_ignored_status,
-                         compl_ignored_status_inner],
+                outputs=[compl_generated, compl_suggest, compl_ignored_status_inner],
             )
             copy_compl_btn.click(
                 fn=lambda: None, inputs=[], outputs=[],
