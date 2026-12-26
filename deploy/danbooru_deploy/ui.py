@@ -14,7 +14,7 @@ import gradio as gr
 from PIL import Image
 
 from .core import CATEGORY_MAP, get_category_name
-from .generator import DEFAULT_BLACKLIST, expand_blacklist
+from .generator import DEFAULT_BLACKLIST
 
 DEFAULT_BLACKLIST_TEXT = ", ".join(DEFAULT_BLACKLIST)
 
@@ -142,7 +142,10 @@ def build_app(
     }
     """
 
-    with gr.Blocks(title="DanbooruTagQuery", theme=gr.themes.Soft(), css=css) as app:
+    # Gradio >=6: theme/css belong to launch(), not Blocks(). Stash them on
+    # the app object; both launch paths (launch() below and cli.main) pass
+    # them through. Gradio 5 launch() accepts theme/css too.
+    with gr.Blocks(title="DanbooruTagQuery") as app:
         gr.Markdown("# 🏷️ DanbooruTagQuery")
 
         with gr.Row():
@@ -228,8 +231,8 @@ def build_app(
         if generator is None:
             gr.Markdown("<i>Tag Generator model not loaded on this deployment.</i>")
             compl_seed = compl_generated = compl_suggest = None
-            compl_blacklist = compl_ignored_status = None
-            compl_flood = compl_flood_thr = compl_flood_hops = None
+            compl_blacklist = compl_blacklist_on = compl_ignored_status = None
+            compl_flood_thr = compl_flood_hops = None
             compl_temp = compl_topk = compl_topp = compl_thr = None
             compl_variant = compl_preset = compl_preset_desc = compl_gen_status = None
             use_seed_btn = complete_btn = None
@@ -308,19 +311,20 @@ def build_app(
                 compl_topp = gr.Slider(label="Top-P (1 = off)", value=_def_topp, minimum=0.0, maximum=1.0, step=0.05)
                 compl_thr = gr.Number(label="Max new tags", value=40, minimum=0, step=1)
             with gr.Accordion("🙈 Ignored tags (blacklist)", open=False):
+                compl_blacklist_on = gr.Checkbox(
+                    label="Enable blacklist", value=True)
                 compl_blacklist = gr.Textbox(
                     label="Ignored tags",
                     lines=2,
                     value=DEFAULT_BLACKLIST_TEXT,
-                    info="Comma-separated tags or groups (e.g. censored, naruto). "
-                         "Masked during generation and stripped from seeds. Empty = off.",
+                    info="Comma-separated seed tags, expanded via embedding floodfill "
+                         "(BFS over cosine neighbours, sliders below). Masked during "
+                         "generation and stripped from seeds. Empty = off.",
                 )
                 with gr.Row():
-                    compl_flood = gr.Checkbox(
-                        label="Floodfill expansion (embedding graph)", value=False, scale=1)
                     compl_flood_thr = gr.Slider(
                         label="Cosine threshold", minimum=0.40, maximum=0.80,
-                        step=0.01, value=0.60, scale=1)
+                        step=0.01, value=0.70, scale=1)
                     compl_flood_hops = gr.Number(
                         label="Hops", minimum=1, maximum=3, step=1, value=2, scale=1)
             compl_ignored_status = gr.Markdown("")
@@ -544,13 +548,11 @@ def build_app(
                 outputs=[compl_preset, compl_temp, compl_topk, compl_topp,
                          compl_preset_desc, compl_gen_status])
 
-            def _ignored_report(gen_obj, blocked, groups, flood_added=None, flood_label=None):
+            def _ignored_report(gen_obj, blocked, flood_added=None, flood_label=None):
                 stats = getattr(gen_obj, "last_blocked_stats", {}) or {}
                 if not blocked:
                     return "🙈 Blacklist: off (no active tags)."
                 parts = [f"{len(blocked)} tags blocked"]
-                if groups:
-                    parts.append("groups: " + ", ".join(groups))
                 if flood_label:
                     parts.append(flood_label)
                 if flood_added:
@@ -567,26 +569,29 @@ def build_app(
                     parts.append("none nearly picked")
                 return "🙈 Ignored — " + "; ".join(parts) + "."
 
-            def on_complete(seed_text, blacklist_text, flood_on, flood_thr, flood_hops, temp, topk, topp, max_new):
+            def on_complete(seed_text, blacklist_on, blacklist_text, flood_thr, flood_hops, temp, topk, topp, max_new):
                 # Pure seed -> completion. The image/tagger never influences
                 # generation (no reranking, no conditioning).
                 gen_obj = gen_state.get("gen")
                 seed = _parse_seed(seed_text)
                 if not seed or gen_obj is None:
                     return '', '<i>No seed tags.</i>', ""
-                blocked, groups = expand_blacklist(_parse_seed(blacklist_text), gen_obj.vocab)
+                terms = _parse_seed(blacklist_text) if blacklist_on else []
+                blocked_exact = {t for t in terms if t in gen_obj.vocab}
+                if blacklist_on:
+                    blocked, finfo = gen_obj.floodfill_expand(
+                        terms, threshold=float(flood_thr or 0.70), hops=int(flood_hops or 2))
+                else:
+                    blocked, finfo = set(), {"available": False}
                 flood_added, flood_label = set(), None
-                if flood_on:
-                    fb, finfo = gen_obj.floodfill_expand(
-                        _parse_seed(blacklist_text),
-                        threshold=float(flood_thr or 0.55), hops=int(flood_hops or 2))
-                    if finfo.get("available"):
-                        flood_added = fb - blocked
-                        blocked |= fb
-                        flood_label = (f"floodfill @{float(flood_thr or 0.55):.2f}×"
-                                       f"{int(flood_hops or 2)} from {', '.join(finfo.get('seeds', [])) or '—'}")
-                    else:
-                        flood_label = "floodfill unavailable (embeddings not loaded)"
+                if blacklist_on and finfo.get("available"):
+                    flood_added = blocked - blocked_exact
+                    thr_v, hops_v = float(flood_thr or 0.70), int(flood_hops or 2)
+                    flood_label = (f"floodfill @{thr_v:.2f}×{hops_v} "
+                                   f"from {', '.join(finfo.get('seeds', [])) or '—'}")
+                elif blacklist_on:
+                    blocked = blocked_exact
+                    flood_label = "floodfill unavailable (embeddings not loaded) — exact tags only"
                 gen = gen_obj.generate(
                     seed, temperature=float(temp),
                     top_k=int(topk) if topk else None,
@@ -605,11 +610,11 @@ def build_app(
                         '<th style="text-align:right">Score</th><th>Category</th></tr></thead>'
                         f'<tbody>{"".join(rows)}</tbody></table>')
                 return (', '.join(eff_seed + gen), html,
-                        _ignored_report(gen_obj, blocked, groups, flood_added, flood_label))
+                        _ignored_report(gen_obj, blocked, flood_added, flood_label))
 
             complete_btn.click(
                 fn=on_complete,
-                inputs=[compl_seed, compl_blacklist, compl_flood, compl_flood_thr,
+                inputs=[compl_seed, compl_blacklist_on, compl_blacklist, compl_flood_thr,
                         compl_flood_hops, compl_temp, compl_topk, compl_topp, compl_thr],
                 outputs=[compl_generated, compl_suggest, compl_ignored_status],
             )
@@ -632,7 +637,7 @@ def build_app(
         gpu_hidden_state = gr.State(value=None)
 
         @spaces.GPU
-        def _gpu_dummy():
+        def _gpu_dummy(*_args):
             return None
 
         gpu_hidden_state.change(
@@ -662,6 +667,8 @@ def build_app(
                 outputs=[model_status],
             )
 
+    app._dtq_theme = gr.themes.Soft()
+    app._dtq_css = css
     return app
 
 
@@ -684,4 +691,6 @@ def launch(
         hf_repo=hf_repo,
         generator=generator,
     )
+    kwargs.setdefault("theme", getattr(app, "_dtq_theme", None))
+    kwargs.setdefault("css", getattr(app, "_dtq_css", None))
     app.launch(share=share, **kwargs)

@@ -10,31 +10,14 @@ from pathlib import Path
 
 import numpy as np
 
-# Curated blacklist groups: typing the group name OR any member tag blocks
-# the whole cluster. Candidates are filtered to the artifact's vocab at
-# runtime, so broad lists are safe (non-existent tags are ignored).
-BLACKLIST_GROUPS: dict[str, list[str]] = {
-    "naruto": [
-        "naruto", "naruto_(series)", "naruto_(character)", "naruto_shippuuden",
-        "boruto:_naruto_next_generations", "uzumaki_naruto", "uchiha_sasuke",
-        "haruno_sakura", "hatake_kakashi", "hyuuga_hinata", "yamanaka_ino",
-        "jiraiya", "orochimaru", "tsunade_(naruto)", "gaara", "uchiha_itachi",
-        "uzumaki_kushina", "namikaze_minato", "pain_(naruto)", "akatsuki",
-        "konohagakure_symbol", "byakugan",
-    ],
-    "censored": [
-        "censored", "mosaic", "mosaic_censoring", "mosaic_censor", "censoring",
-        "bar_censor", "censor_bar", "sensor_bar", "hair_censor",
-        "out-of-frame_censoring",
-    ],
-}
 
 # Default blacklist shipped to the UI. Entries not in the artifact vocab
 # (e.g. quality/rating meta tags, which this vocab excludes) are no-ops.
 DEFAULT_BLACKLIST: list[str] = [
-    "worst_quality", "low_quality", "blurry", "jpeg_artifacts", "sepia",
+    "chromatic_aberration", "artistic_error", "sepia",
+    "bad_anatomy", "bad_proportions", "bad_perspective", "bad_hands",
+    "bad_feet", "bad_leg", "extra_ears",
     "censored", "guro", "scat", "furry",
-    "rating:explicit", "rating:questionable",
 ]
 
 
@@ -42,36 +25,10 @@ def _normalize_tag(term) -> str:
     return str(term).strip().lower().replace(" ", "_")
 
 
-def expand_blacklist(terms, vocab) -> tuple[set[str], list[str]]:
-    """Resolve user blacklist terms to concrete vocab tags.
-
-    A term expands to its whole group if it is a group name or a member of
-    a group; otherwise it blocks itself if present in vocab.
-    Returns (blocked_tags, group_names_hit).
-    """
-    vocab_tags = set(vocab.keys()) if isinstance(vocab, dict) else set(vocab)
-    member_to_group = {}
-    for gname, members in BLACKLIST_GROUPS.items():
-        for m in members:
-            member_to_group[m] = gname
-    blocked: set[str] = set()
-    groups_hit: list[str] = []
-    for raw in terms or []:
-        term = _normalize_tag(raw)
-        if not term:
-            continue
-        gname = term if term in BLACKLIST_GROUPS else member_to_group.get(term)
-        if gname:
-            if gname not in groups_hit:
-                groups_hit.append(gname)
-            blocked.update(m for m in BLACKLIST_GROUPS[gname] if m in vocab_tags)
-        elif term in vocab_tags:
-            blocked.add(term)
-    return blocked, groups_hit
-
 
 class DanbooruTagGenerator:
-    def __init__(self, session, vocab, eos, pad, bos, meta=None, model_dir=None, emb_n=None):
+    def __init__(self, session, vocab, eos, pad, bos, meta=None, model_dir=None, emb_n=None,
+                 nbr_idx=None, nbr_sim=None):
         self.session = session
         self.vocab = vocab
         self.id2tag = {i: t for t, i in vocab.items()}
@@ -90,8 +47,13 @@ class DanbooruTagGenerator:
         # Stats from the most recent generate() call with blocking active.
         self.last_blocked_stats: dict = {"per_tag": {}, "seed_removed": []}
         # L2-normalized tied embeddings (rows in token-id order), if loaded.
-        # Powers embedding-graph floodfill blacklist expansion.
+        # Powers embedding-graph floodfill (BFS) blacklist expansion.
         self._emb_n = emb_n
+        # Precomputed top-K neighbour index (shipped in the artifact as
+        # neighbors.npz): rows in token-id order, sims descending. Preferred
+        # over _emb_n — no onnx parse at load, ~3MB RAM instead of ~18MB.
+        self._nbr_idx = nbr_idx
+        self._nbr_sim = nbr_sim
 
     @classmethod
     def load(cls, model_dir, use_cuda=False):
@@ -105,40 +67,74 @@ class DanbooruTagGenerator:
         pad = int(meta.get("pad", len(vocab) + 1))
         bos = int(meta.get("bos", len(vocab) + 2))
         emb_n = None
-        try:
-            import onnx as _onnx
-            _m = _onnx.load(str(d / "model.onnx"), load_external_data=False)
-            for _t in _m.graph.initializer:
-                if len(_t.dims) == 2 and _t.dims[0] >= len(vocab) and _t.dims[1] == 384:
-                    _arr = _onnx.numpy_helper.to_array(_t).astype(np.float32)
-                    _rows = _arr[:len(vocab)]  # token ids 0..len(vocab)-1 are tags
-                    emb_n = _rows / np.maximum(np.linalg.norm(_rows, axis=1, keepdims=True), 1e-9)
-                    break
-        except Exception:
-            emb_n = None  # floodfill unavailable; curated blacklist still works
-        return cls(session, vocab, eos, pad, bos, meta=meta, model_dir=d, emb_n=emb_n)
+        nbr_idx = nbr_sim = None
+        _nbr_path = d / "neighbors.npz"
+        if _nbr_path.exists():
+            try:
+                _z = np.load(_nbr_path)
+                nbr_idx, nbr_sim = _z["indices"], _z["sims"]
+            except Exception:
+                nbr_idx = nbr_sim = None
+        if nbr_idx is None:
+            try:
+                import onnx as _onnx
+                _m = _onnx.load(str(d / "model.onnx"), load_external_data=False)
+                for _t in _m.graph.initializer:
+                    if len(_t.dims) == 2 and _t.dims[0] >= len(vocab) and _t.dims[1] == 384:
+                        _arr = _onnx.numpy_helper.to_array(_t).astype(np.float32)
+                        _rows = _arr[:len(vocab)]  # token ids 0..len(vocab)-1 are tags
+                        emb_n = _rows / np.maximum(np.linalg.norm(_rows, axis=1, keepdims=True), 1e-9)
+                        break
+            except Exception:
+                emb_n = None  # floodfill unavailable; exact blacklist still works
+        return cls(session, vocab, eos, pad, bos, meta=meta, model_dir=d, emb_n=emb_n,
+                   nbr_idx=nbr_idx, nbr_sim=nbr_sim)
 
-    def floodfill_expand(self, terms, threshold=0.55, hops=2):
+    def floodfill_expand(self, terms, threshold=0.60, hops=2, edge_topk=15):
         """Expand blacklist terms via bounded BFS on the embedding graph.
 
-        From each seed term present in vocab, repeatedly add tags whose
-        cosine similarity to any frontier tag is >= threshold, up to `hops`
-        rounds. Returns (blocked_tags, info). Blocked set includes seeds.
+        Per seed term (present in vocab), BFS up to `hops` rounds; an edge
+        from a frontier tag to a candidate counts only if the candidate is
+        among the frontier tag's `edge_topk` nearest neighbours AND cosine
+        >= threshold. The top-k constraint keeps the fill from percolating
+        into the giant component. Returns (blocked_tags, info); the set
+        includes the seed tags themselves.
         """
-        if self._emb_n is None:
+        if self._emb_n is None and self._nbr_idx is None:
             return set(), {"available": False}
-        seed_ids = {self.vocab[t] for t in (_normalize_tag(x) for x in (terms or ())) if t in self.vocab}
-        visited = set(seed_ids)
-        frontier = list(seed_ids)
-        for _ in range(max(1, int(hops or 1))):
-            if not frontier:
-                break
-            sims = self._emb_n[frontier] @ self._emb_n.T
-            cand = np.where((sims >= float(threshold)).any(axis=0))[0].tolist()
-            frontier = [int(c) for c in cand if int(c) not in visited]
-            visited.update(frontier)
+        thr = float(threshold)
+        visited: set[int] = set()
+        seed_ids: set[int] = set()
+        for raw in terms or ():
+            t = _normalize_tag(raw)
+            if t not in self.vocab:
+                continue
+            seed = self.vocab[t]
+            seed_ids.add(seed)
+            seen = {seed}
+            frontier = [seed]
+            for _ in range(max(1, int(hops or 1))):
+                new_frontier = []
+                for f in frontier:
+                    if self._nbr_idx is not None:
+                        pairs = zip(self._nbr_idx[f][:edge_topk].tolist(),
+                                    self._nbr_sim[f][:edge_topk].tolist())
+                    else:
+                        sims = self._emb_n[f] @ self._emb_n.T
+                        sims[f] = -2.0
+                        cand = np.argpartition(-sims, edge_topk)[:edge_topk]
+                        pairs = [(int(c), float(sims[c])) for c in cand.tolist()]
+                    for c, s in pairs:
+                        if s >= thr and c not in seen:
+                            seen.add(c)
+                            new_frontier.append(int(c))
+                frontier = new_frontier
+                if not frontier:
+                    break
+            visited |= seen
         blocked = {self.id2tag[i] for i in visited if i in self.id2tag}
-        info = {"available": True, "threshold": float(threshold), "hops": int(hops or 1),
+        info = {"available": True, "threshold": thr, "hops": int(hops or 1),
+                "edge_topk": int(edge_topk),
                 "seeds": [self.id2tag[i] for i in sorted(seed_ids)], "size": len(blocked)}
         return blocked, info
 

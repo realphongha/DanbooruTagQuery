@@ -114,7 +114,7 @@ def download_generator(
     """Download the Danbooru Tag Generator artifact; return its local dir."""
     hf = _import_hf_hub()
     matrix = hf.hf_hub_download(repo_id=hf_repo, filename=f"{subdir}/model.onnx", repo_type="model")
-    for name in ("vocab.json", "meta.json"):
+    for name in ("vocab.json", "meta.json", "neighbors.npz"):
         try:
             hf.hf_hub_download(repo_id=hf_repo, filename=f"{subdir}/{name}", repo_type="model")
         except Exception:

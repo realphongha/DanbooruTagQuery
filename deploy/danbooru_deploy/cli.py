@@ -231,7 +231,8 @@ def main(argv=None, *, use_cuda="auto", host=None, port=None):
     )
     p = int(p_str) if p_str else None
 
-    app.launch(server_name=h, server_port=p, share=args.share, ssr_mode=False)
+    app.launch(server_name=h, server_port=p, share=args.share, ssr_mode=False,
+               theme=getattr(app, "_dtq_theme", None), css=getattr(app, "_dtq_css", None))
 
 
 if __name__ == "__main__":
