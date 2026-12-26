@@ -7,6 +7,7 @@ marker for Hugging Face Spaces (MockSpaces stub when ``spaces`` absent).
 
 from __future__ import annotations
 
+import inspect
 import tempfile
 import time
 
@@ -142,10 +143,16 @@ def build_app(
     }
     """
 
-    # Gradio >=6: theme/css belong to launch(), not Blocks(). Stash them on
-    # the app object; both launch paths (launch() below and cli.main) pass
-    # them through. Gradio 5 launch() accepts theme/css too.
-    with gr.Blocks(title="DanbooruTagQuery") as app:
+    # Gradio 6 moved theme/css from Blocks() to launch(); Gradio 5 wants
+    # them in Blocks() and REJECTS them in launch(). Branch on major version
+    # for construction, and stash for launch-paths via _launch_compat below.
+    try:
+        _g_major = int(str(gr.__version__).split(".")[0])
+    except Exception:
+        _g_major = 5
+    _blocks_ctx = (gr.Blocks(title="DanbooruTagQuery") if _g_major >= 6
+                   else gr.Blocks(title="DanbooruTagQuery", theme=gr.themes.Soft(), css=css))
+    with _blocks_ctx as app:
         gr.Markdown("# 🏷️ DanbooruTagQuery")
 
         with gr.Row():
@@ -672,6 +679,21 @@ def build_app(
     return app
 
 
+def _launch_compat(app, **kwargs):
+    """app.launch(**kwargs) dropping kwargs the installed Gradio rejects.
+
+    Gradio 5 launch() has no theme/css params; Gradio 6 requires them there.
+    Filter by signature so both versions start cleanly.
+    """
+    try:
+        params = inspect.signature(app.launch).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        kwargs = {k: v for k, v in kwargs.items() if k in params}
+    return app.launch(**kwargs)
+
+
 def launch(
     predict_fn,
     cat_map: dict[str, int],
@@ -693,4 +715,4 @@ def launch(
     )
     kwargs.setdefault("theme", getattr(app, "_dtq_theme", None))
     kwargs.setdefault("css", getattr(app, "_dtq_css", None))
-    app.launch(share=share, **kwargs)
+    _launch_compat(app, share=share, **kwargs)

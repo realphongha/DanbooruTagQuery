@@ -152,7 +152,7 @@ def main(argv=None, *, use_cuda="auto", host=None, port=None):
         parser.error("provide an image path with --no-ui")
 
     # ── web UI ─────────────────────────────────────────────────────────────
-    from .ui import build_app
+    from .ui import build_app, _launch_compat
 
     predict_fn, predictor = _make_predict_fn(ckpt, cuda)
 
@@ -231,8 +231,8 @@ def main(argv=None, *, use_cuda="auto", host=None, port=None):
     )
     p = int(p_str) if p_str else None
 
-    app.launch(server_name=h, server_port=p, share=args.share, ssr_mode=False,
-               theme=getattr(app, "_dtq_theme", None), css=getattr(app, "_dtq_css", None))
+    _launch_compat(app, server_name=h, server_port=p, share=args.share, ssr_mode=False,
+                   theme=getattr(app, "_dtq_theme", None), css=getattr(app, "_dtq_css", None))
 
 
 if __name__ == "__main__":
