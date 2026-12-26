@@ -238,7 +238,7 @@ def build_app(
         if generator is None:
             gr.Markdown("<i>Tag Generator model not loaded on this deployment.</i>")
             compl_seed = compl_generated = compl_suggest = None
-            compl_blacklist = compl_blacklist_on = compl_ignored_status = None
+            compl_blacklist = compl_blacklist_on = compl_ignored_status = compl_ignored_status_inner = None
             compl_flood_thr = compl_flood_hops = None
             compl_temp = compl_topk = compl_topp = compl_thr = None
             compl_variant = compl_preset = compl_preset_desc = compl_gen_status = None
@@ -334,6 +334,7 @@ def build_app(
                         step=0.01, value=0.70, scale=1)
                     compl_flood_hops = gr.Number(
                         label="Hops", minimum=1, maximum=3, step=1, value=2, scale=1)
+                compl_ignored_status_inner = gr.Markdown("")
             compl_ignored_status = gr.Markdown("")
             with gr.Column(elem_id="compl-wrap"):
                 compl_generated = gr.Textbox(label="Completed set", lines=3, elem_id="compl-text")
@@ -582,7 +583,7 @@ def build_app(
                 gen_obj = gen_state.get("gen")
                 seed = _parse_seed(seed_text)
                 if not seed or gen_obj is None:
-                    return '', '<i>No seed tags.</i>', ""
+                    return '', '<i>No seed tags.</i>', "", ""
                 terms = _parse_seed(blacklist_text) if blacklist_on else []
                 blocked_exact = {t for t in terms if t in gen_obj.vocab}
                 if blacklist_on:
@@ -616,14 +617,15 @@ def build_app(
                 html = ('<table style="width:100%"><thead><tr><th>Tag</th>'
                         '<th style="text-align:right">Score</th><th>Category</th></tr></thead>'
                         f'<tbody>{"".join(rows)}</tbody></table>')
-                return (', '.join(eff_seed + gen), html,
-                        _ignored_report(gen_obj, blocked, flood_added, flood_label))
+                _msg = _ignored_report(gen_obj, blocked, flood_added, flood_label)
+                return (', '.join(eff_seed + gen), html, _msg, _msg)
 
             complete_btn.click(
                 fn=on_complete,
                 inputs=[compl_seed, compl_blacklist_on, compl_blacklist, compl_flood_thr,
                         compl_flood_hops, compl_temp, compl_topk, compl_topp, compl_thr],
-                outputs=[compl_generated, compl_suggest, compl_ignored_status],
+                outputs=[compl_generated, compl_suggest, compl_ignored_status,
+                         compl_ignored_status_inner],
             )
             copy_compl_btn.click(
                 fn=lambda: None, inputs=[], outputs=[],
