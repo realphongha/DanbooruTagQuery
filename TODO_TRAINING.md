@@ -28,7 +28,7 @@ Defaults equal the old recipe, except `kd_loss`. Set in a config file or with `-
 |---|---|---|---|
 | `per_tag_head` | `false` | `true` | All tags share one classifier, so a query only decides *where* to look. Adds a weight and bias per tag (+11.7M params on L/16), zero-initialised, so it starts as exactly the old head. |
 | `adam_eps` | `1e-8` | `1e-10` | BCE averages over 11k tags, so gradients are about as small as `eps`. In the L/16 optimizer state this shrank steps by ~12% on average in the backbone and ~78% in the head's output projection. |
-| `decay_norm_bias` | `true` | `false` | No weight decay on norms, biases, tag queries and tokens. |
+| `decay_norm_bias` | `true` | `false` | No weight decay on norms, biases and tokens. Tag queries keep it (see "Query init" below). |
 | `kd_loss` | `softmax` | `sigmoid` (**new default**) | Softmax ignores a constant shift of all logits, and its gradient was ~86x the BCE's in a synthetic test. Only matters with a teacher. |
 | `grad_clip` | `0` | `0` | Available, off. Typical late gradient norm was 0.013, so `1.0` does nothing; start near `0.1`. |
 
@@ -79,6 +79,13 @@ Roughly in order of expected value. Test each separately.
 - [ ] **Isolate the head's contribution:** train the same S/16 with mean pooling + a linear layer (that
       head was removed in `3d102b6`). Without this run, we can't say how much of the lead over WD
       comes from the tag-query head and how much from DINOv3 and the data.
+- [ ] **Query init:** tag queries start as random noise with std 1, and weight decay is what shrinks it. In the
+      published L/16, leftover init noise still accounts for about 59% of the query variance (estimated from
+      the LR schedule). Try std 0.02. Rollback: std 1.
+- [ ] **SigLIP query init, retry:** the version removed in `3d102b6` did not help, but had problems. It padded
+      to the longest tag, while SigLIP's text encoder needs `padding="max_length"`, so the embeddings were
+      probably poor. It also hard-coded 384 dims, so it only fitted S/16. Compare with std 0.02 random
+      queries at the same scale, so the test measures the text knowledge and not the scale.
 - [ ] **Stronger head:** residual from the query + LayerNorm + MLP, then a second decoder block or
       self-attention between tags. Self-attention over 11k tags is expensive; group the queries.
 - [ ] **Resolution:** training images are 360px thumbnails upscaled to 448. Try `--set image_size=352`

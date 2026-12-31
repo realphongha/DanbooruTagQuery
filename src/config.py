@@ -39,7 +39,7 @@ class TrainConfig:
     # Recipe v2 switches. Defaults reproduce the published L/16 recipe; see TODO_TRAINING.md.
     per_tag_head: bool = False  # per-tag classifier weight + bias on top of the shared classifier
     adam_eps: float = 1e-8  # gradients are ~1e-8 because BCE averages over ~11k tags; v2 uses 1e-10
-    decay_norm_bias: bool = True  # False: no weight decay on norms, biases, tag queries, tokens
+    decay_norm_bias: bool = True  # False: no weight decay on norms, biases, tokens
     grad_clip: float = 0.0  # max global grad norm; 0 = off
 
     def projector_dims(self) -> tuple[int, int] | None:

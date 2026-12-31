@@ -97,7 +97,8 @@ def build_param_groups(model, config) -> list[dict]:
             continue
         decay, no_decay = [], []
         for name, p in module.named_parameters():
-            skip = p.ndim < 2 or name.endswith(("tag_queries", "_token", "_embed"))
+            # tag_queries stay decayed: they start as std-1 noise that only weight decay removes.
+            skip = p.ndim < 2 or name.endswith(("_token", "_embed"))
             (no_decay if skip else decay).append(p)
         groups.append({"params": decay, "lr": lr})
         if no_decay:
