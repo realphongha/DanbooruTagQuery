@@ -9,8 +9,13 @@ Copy-paste commands. No troubleshooting. No architecture discussion.
 Install dependencies:
 
 ```bash
-uv sync
+uv sync --extra train                    # training, evaluation, data prep, tools
+uv sync --extra deploy                   # ONNX inference + web UI only
+uv sync --extra train --extra deploy     # everything (needed for ONNX with src.infer / src.evaluate)
 ```
+
+`deploy` installs `onnxruntime-gpu` on x86_64 Linux/Windows and `onnxruntime` (CPU) elsewhere.
+To force the CPU runtime, use `--extra deploy-cpu` in place of `--extra deploy`.
 
 Dataset parquet files (two sizes):
 

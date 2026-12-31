@@ -4,34 +4,71 @@ version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.11"
+# Shared by training and deployment. Pick extras for the rest:
+#   uv sync --extra train                       training, eval, data prep, tools
+#   uv sync --extra deploy                      ONNX inference + web UI
+#   uv sync --extra train --extra deploy        everything
+# If onnxruntime-gpu fails, use `deploy-cpu` in place of `deploy`.
 dependencies = [
-    "datasets>=5.0.0",
-    "matplotlib>=3.11.1",
-    "pandas>=3.0.5",
-    "pillow>=12.3.0",
-    "pyarrow>=25.0.0",
-    "python-dotenv>=1.1.0",
-    "requests>=2.34.2",
-    "scikit-learn>=1.9.0",
-    "tensorboard>=2.21.0",
-    "timm>=1.0.28",
-    "torch>=2.13.0",
-    "transformers>=4.56.0",
-    "torchvision>=0.28.0",
-    "tqdm>=4.69.0",
-    "wandb>=0.18.0",
-    "sentencepiece>=0.2.2",
-    "cloudscraper>=1.2.71",
-    "curl-cffi>=0.15.0",
+    "huggingface-hub>=0.27.0",
+    "numpy>=2.0.0",
     "onnx>=1.22.0",
-    "onnxscript>=0.7.1",
-    "onnxruntime-gpu>=1.28.0",
+    "pillow>=12.3.0",
+    "requests>=2.34.2",
+    "tqdm>=4.69.0",
 ]
 
 [project.optional-dependencies]
-ui = ["gradio>=5.0.0"]
+train = [
+    # model + training
+    "timm>=1.0.28",
+    "torch>=2.13.0",
+    "torchvision>=0.28.0",
+    "transformers>=4.56.0",
+    "sentencepiece>=0.2.2",
+    # data
+    "datasets>=5.0.0",
+    "pandas>=3.0.5",
+    "pyarrow>=25.0.0",
+    # image/metadata download
+    "cloudscraper>=1.2.71",
+    "curl-cffi>=0.15.0",
+    "python-dotenv>=1.1.0",
+    # metrics, logging, plots
+    "matplotlib>=3.11.1",
+    "scikit-learn>=1.9.0",
+    "scipy>=1.15.0",
+    "tensorboard>=2.21.0",
+    "wandb>=0.18.0",
+    # ONNX export
+    "onnxscript>=0.7.1",
+    # tools/explorer.py
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+]
+# GPU runtime where wheels exist (x86_64 Linux/Windows), CPU runtime elsewhere.
+deploy = [
+    "gradio>=5.0.0",
+    "onnxruntime-gpu>=1.28.0 ; (sys_platform == 'linux' and platform_machine == 'x86_64') or (sys_platform == 'win32' and platform_machine == 'AMD64')",
+    "onnxruntime>=1.28.0 ; (sys_platform != 'linux' or platform_machine != 'x86_64') and (sys_platform != 'win32' or platform_machine != 'AMD64')",
+]
+# Same as `deploy`, but always the CPU runtime.
+deploy-cpu = [
+    "gradio>=5.0.0",
+    "onnxruntime>=1.28.0",
+]
+# Extra deps for the third-party models in src/compared_models (needs `train`).
 arena = [
     "einops>=0.8.0",
-    "huggingface-hub>=0.27.0",
     "safetensors>=0.5.0",
+]
+
+[tool.uv]
+# onnxruntime and onnxruntime-gpu install into the same `onnxruntime/` folder,
+# so they must never be installed together.
+conflicts = [
+    [
+        { extra = "deploy" },
+        { extra = "deploy-cpu" },
+    ],
 ]
