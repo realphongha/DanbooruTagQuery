@@ -8,6 +8,16 @@ mistakes are fine. Everything after the simple plan is background: use its promp
 **Files to copy to the training box** (git-ignored, so `git pull` does not bring them):
 `data/danbooru2025_mini150k_train.parquet` (35 MB) and `data/tag_to_id.json`.
 
+**Tag notes and groups:** two files from
+[booru-prompt-gallery](https://github.com/Mexes-GM/booru-prompt-gallery), the same ones the pilot used. The repo
+is AGPL-3.0, so download them into `data/` (git-ignored) and do not commit them:
+
+```bash
+U=https://raw.githubusercontent.com/Mexes-GM/booru-prompt-gallery/dcf15a2ec2d2dd7408e41ab01367c52f500f8664/public
+curl -fL -o data/natural-prompt-phrases.json $U/natural-prompt-phrases.json   # notes
+curl -fL -o data/tags-core.json $U/tags-core.json                             # groups
+```
+
 **Gemma server** (what the pilot used; needs a llama.cpp recent enough for Gemma 4):
 
 ```bash
@@ -28,7 +38,8 @@ Request settings: temperature 0.4, top_p 0.95, top_k 64, `response_format: {"typ
 3. [ ] Pick a style (casual 35%, short 25%, medium 25%, long 15%) and that many random tags: 1-3, 3-7, 8-15,
        16-32. Always keep the count tag and the character. Skip `solo`. Skip a tag when a longer picked tag
        ends with it (`scarf` with `red_scarf`).
-4. [ ] Ask Gemma with the system prompt, message format and starter examples in section 4.
+4. [ ] Ask Gemma with the system prompt, message format and starter examples in section 4. Build the group
+       lines and `NOTES` with `describe()` below.
 5. [ ] Drop the text if the JSON is broken or the word rule below hits. No checker model.
 6. [ ] Append to `data/nl_pairs.jsonl` with the image id, so a stopped run can continue.
 7. [ ] Write two training rows per text, in the format of section 8. The answer tags are the tags sent minus
@@ -54,11 +65,44 @@ def bad(text, tags):
 In the pilot this rule alone took one-person texts from 19/65 wrong to 6/52. Expect a bit worse on new texts:
 the rule was written after reading those.
 
+```python
+NOTE = json.load(open("data/natural-prompt-phrases.json"))
+CAT = json.load(open("data/tags-core.json"))
+GROUPS = [("LOOKS", "appearance"), ("CLOTHES", "clothing"), ("ITEMS", "equipment"), ("FRAMING", "pose:camera"),
+          ("POSE", "pose"), ("CREATURE", "creature"), ("PLACE", "scenery"), ("OTHER", "")]
+BAD_NOTES = {"one eye closed", "jirai kei", "mahjong", ";("}     # notes that add facts; extend while reading
+
+def describe(tags):
+    """Picked tags (with spaces, without count and character tags) -> group lines + NOTES."""
+    groups, notes = {}, []
+    for t in tags:
+        cat = CAT.get(t, "")
+        groups.setdefault(next(g for g, prefix in GROUPS if cat.startswith(prefix)), []).append(t)
+        n = NOTE.get(t, {"kind": "none", "text": ""})
+        text = n["text"].replace("{pos}", "their")
+        adds = re.search(r"holding|own hands", text) and "hold" not in t
+        if n["kind"] not in ("none", "keep") and t not in BAD_NOTES and not adds and text not in (t, f"a {t}", f"an {t}"):
+            notes.append(f"- {t}: {text}")
+    lines = [f"{g}: {', '.join(groups[g])}" for g, _ in GROUPS if g in groups]
+    return "\n".join(lines + (["NOTES:"] + notes if notes else []))
+```
+
+Tags without a category go to `OTHER`, which is fine. Many tags have no note because they are plain.
+
+**NSFW: not tested yet.** The pilot used `G`-rated images only. In the first 100 texts, include some `q`/`e` rows
+and look for:
+
+- refusals or empty text
+- softened wording, or tags silently moved to `unused`
+- age words: use `woman`/`man` as `PERSON WORD` for these rows, and keep the age filter in step 2
+
+If it refuses or softens, add 2-3 plain-worded examples first. If that is not enough, build the first 5,000 from
+`g`/`s` rows only and treat NSFW as a later step.
+
 **Run:**
 
-- [ ] Make 100, including NSFW, and read them. NSFW was never tested: look for refusals and softened wording.
-      Tag notes and tag groups are also left out here, but the pilot had them, so look for misread tags
-      (`cowboy_shot`, `one_eye_closed`). If those are bad, add ~50 hand-written notes, not a system.
+- [ ] Make 100, including NSFW, and read them. Look for misread tags, notes that add facts (put those in
+      `BAD_NOTES`), and the NSFW problems above.
 - [ ] Make 5,000 (about 2.5 hours at the pilot's 33 texts per minute). That gives 10,000 training rows.
 - [ ] Fully fine-tune Qwen3.5 0.8B for 2-3 epochs (section 8). Hold out 200 images for validation.
 - [ ] Try it on ~20 requests typed by a person. Good enough to edit: ship it. Promising: make 20,000. Bad: use
