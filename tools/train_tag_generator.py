@@ -1,10 +1,16 @@
 """Train DanbooruTagGenerator on the full train tag sets (shuffle augmentation).
 
-    python tools/train_tag_gpt.py                          # 3 epochs, d384x6
-    python tools/train_tag_gpt.py --limit-train 4000 --epochs 1 --eval-n 200  # smoke
+    python tools/train_tag_generator.py                          # 3 epochs, d384x6
+    python tools/train_tag_generator.py --limit-train 4000 --epochs 1 --eval-n 200  # smoke
 
-Eval each epoch: batched greedy generation on val sets (10%/50% revealed),
-F1 against hidden tags. Checkpoints in models/danbooru_tag_generator/.
+Options that did not help: --loss set (score every remaining tag, not just the one
+the shuffle picked) together with --sched cosine, 5 epochs, lost to the published
+model: val NLL 4.991 vs 4.966 on 4,000 sets, F1 tied or slightly worse. The two
+were not tested separately.
+
+Eval each epoch: held-out NLL on fixed shuffles, plus batched greedy generation
+on val sets (10%/50% revealed), F1 against hidden tags.
+Checkpoints in models/danbooru_tag_generator/.
 """
 import argparse, json, math, sys, time
 from pathlib import Path
@@ -62,6 +68,41 @@ class LengthGroupedBatchSampler(Sampler):
         rng.shuffle(batches)
         return iter(batches)
 
+def set_loss_sum(logits, y):
+    """Summed set-target NLL and token count. y: tags..., EOS, then -100 padding."""
+    B, T = y.shape
+    valid = y != -100
+    pos = torch.arange(T, device=y.device)
+    is_tag = pos[None] < valid.sum(1, keepdim=True) - 1     # valid minus the EOS
+    logp = logits.float().log_softmax(-1)
+    lp = logp.gather(2, y.clamp(min=0)[:, None].expand(B, T, T))    # [b, t, j] = log p(y_j | prefix t)
+    m = (pos[None] >= pos[:, None])[None] & is_tag[:, None]         # tags not in the prefix yet
+    m = m | (torch.eye(T, dtype=torch.bool, device=y.device)[None] & (valid & ~is_tag)[:, None])  # EOS
+    per_pos = -(lp * m).sum(-1) / m.sum(-1).clamp(min=1)
+    return (per_pos * valid).sum(), valid.sum()
+
+def loss_fn(logits, y, kind):
+    if kind == 'set':
+        tot, n = set_loss_sum(logits, y)
+        return tot / n
+    return F.cross_entropy(logits.view(-1, logits.shape[-1]).float(), y.view(-1), ignore_index=-100)
+
+@torch.no_grad()
+def val_nll(model, flat, offs, rows, eos, bos, pad, max_len, device, batch=128):
+    """Nats/token on fixed shuffles: comparable across epochs, runs and loss kinds."""
+    model.eval()
+    ds = TagDataset(flat, offs, len(offs) - 1, eos, bos, max_len)
+    ds.epoch = 10**6    # one fixed shuffle per set
+    rows = np.asarray(rows)[np.argsort(-np.diff(offs)[rows], kind='stable')]
+    tot, n = 0.0, 0
+    for s in range(0, len(rows), batch):
+        x, y = collate([ds[int(i)] for i in rows[s:s+batch]], pad)
+        x, y = x.to(device), y.to(device)
+        with torch.autocast('cuda', dtype=torch.bfloat16, enabled=x.is_cuda):
+            logits = model(x)
+        a, b = set_loss_sum(logits, y); tot += a.item(); n += b.item()
+    return tot / n
+
 @torch.no_grad()
 def gen_eval(model, val_flat, val_offs, val_n, vocab_size, eos, bos, pad, reveal, n, device, max_new=60, batch=128):
     model.eval()
@@ -82,23 +123,27 @@ def gen_eval(model, val_flat, val_offs, val_n, vocab_size, eos, bos, pad, reveal
         valid = torch.zeros((B, L), dtype=torch.bool)
         for i, p in enumerate(prompts):
             x[i, L-len(p):] = torch.tensor(p); valid[i, L-len(p):] = True
-        x, valid = x.cuda(), valid.cuda()
-        done = torch.zeros(B, dtype=torch.bool, device='cuda')
+        x, valid = x.to(device), valid.to(device)
+        present = torch.zeros((B, vocab_size), dtype=torch.bool, device=device)
+        for i, p in enumerate(prompts): present[i, p] = True
+        done = torch.zeros(B, dtype=torch.bool, device=device)
         gen = [[] for _ in range(B)]
         for _ in range(max_new):
             T = x.shape[1]
-            causal = torch.tril(torch.ones(T, T, dtype=torch.bool, device='cuda'))
+            causal = torch.tril(torch.ones(T, T, dtype=torch.bool, device=device))
             mask = causal[None, None] & valid[:, None, None, :]
             with torch.autocast('cuda', dtype=torch.bfloat16, enabled=x.is_cuda):
                 logits = model(x, attn_mask=mask)[:, -1]
-            pick = logits.argmax(-1)
+            pick = logits.float().masked_fill(present, -torch.inf).argmax(-1)    # no repeats, as in deploy
+            present[torch.arange(B, device=device), pick] = True
+            present[:, eos] = False
             for i in range(B):
                 if not done[i].item():
                     if int(pick[i]) == eos: done[i] = True
                     else: gen[i].append(int(pick[i]))
             if done.all(): break
             x = torch.cat([x, pick[:, None]], dim=1)
-            valid = torch.cat([valid, torch.ones(B, 1, dtype=torch.bool, device='cuda')], dim=1)
+            valid = torch.cat([valid, torch.ones(B, 1, dtype=torch.bool, device=device)], dim=1)
         for i in range(B):
             g = set(gen[i]); tp += len(g & hiddens[i]); fp += len(g - hiddens[i]); fn += len(hiddens[i] - g); added += len(g)
     p = tp / max(tp + fp, 1); r = tp / max(tp + fn, 1)
@@ -117,6 +162,9 @@ def main():
     ap.add_argument('--init-from', default=None, help='checkpoint to resume weights from')
     ap.add_argument('--tagger-emb', default=None, help='tagger ONNX with head.tag_queries to PCA-init embeddings')
     ap.add_argument('--start-epoch', type=int, default=0, help='epoch offset for save names/augmentation')
+    ap.add_argument('--loss', choices=['sampled', 'set'], default='sampled')
+    ap.add_argument('--sched', choices=['hold', 'cosine'], default='hold', help='hold: constant LR, linear decay over the last 20%%')
+    ap.add_argument('--val-nll-n', type=int, default=5000)
     args = ap.parse_args()
     torch.manual_seed(args.seed); np.random.seed(args.seed)
     vocab = json.loads(Path('data/tag_to_id.json').read_text())
@@ -170,13 +218,16 @@ def main():
     warm = max(50, int(0.03 * total_steps)); decay_start = total_steps - int(0.2 * total_steps)
     def lr_at(step):
         if step < warm: return step / warm
+        if args.sched == 'cosine':
+            return 0.02 + 0.98 * 0.5 * (1 + math.cos(math.pi * min(1.0, (step - warm) / max(total_steps - warm, 1))))
         if step < decay_start: return 1.0
         return 1.0 - 0.9 * (step - decay_start) / max(total_steps - decay_start, 1)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_at)
     Path(args.out).mkdir(parents=True, exist_ok=True)
     cfg = dict(vocab_size=V, d=args.d_model, layers=args.layers, heads=args.heads, ff=args.ff,
                eos=EOS, pad=PAD, bos=BOS, args=vars(args))
-    step = 0
+    step = 0; win = []
+    nll_rows = np.arange(min(args.val_nll_n, nval))
     for ep in range(args.epochs):
         ds.epoch = args.start_epoch + ep; sampler.epoch = args.start_epoch + ep
         model.train(); t0 = time.time(); tot_loss, nb = 0.0, 0
@@ -185,20 +236,21 @@ def main():
             x, y = x.to(dev), y.to(dev)
             with torch.autocast('cuda', dtype=torch.bfloat16, enabled=(dev == 'cuda')):
                 logits = model(x)
-            loss = F.cross_entropy(logits.view(-1, V).float(), y.view(-1), ignore_index=-100)
+            loss = loss_fn(logits, y, args.loss)
             (loss / args.grad_accum).backward()
-            tot_loss += loss.item(); nb += 1
+            li = loss.item(); tot_loss += li; nb += 1; win.append(li)
             if (i + 1) % args.grad_accum == 0 or i == len(dl) - 1:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 opt.step(); sched.step(); opt.zero_grad(); step += 1
                 if step % 200 == 0:
-                    print(f'ep{ep+1} step{step}/{total_steps} loss={tot_loss/nb:.4f} lr={sched.get_last_lr()[0]:.2e} {time.time()-t0:.0f}s', flush=True)
+                    print(f'ep{ep+1} step{step}/{total_steps} loss={np.mean(win):.4f} lr={sched.get_last_lr()[0]:.2e} {time.time()-t0:.0f}s', flush=True); win = []
         print(f'epoch {ep+1} done loss={tot_loss/max(nb,1):.4f} ({time.time()-t0:.0f}s)', flush=True)
         torch.cuda.empty_cache()
         ck_pre = dict(state_dict={k: v.cpu() for k, v in model.state_dict().items()}, config=cfg, epoch=ep + 1, metrics={})
         torch.save(ck_pre, f'{args.out}/epoch{args.start_epoch+ep+1}.pt')
         print(f'  saved pre-eval checkpoint {args.out}/epoch{args.start_epoch+ep+1}.pt', flush=True)
-        metrics = {}
+        metrics = dict(val_nll=round(val_nll(model, vflat, voffs, nll_rows, EOS, BOS, PAD, args.max_len, dev), 4))
+        print(f'  val nll={metrics["val_nll"]}', flush=True)
         for reveal in (0.1, 0.5):
             metrics[str(reveal)] = gen_eval(model, vflat, voffs, nval, V, EOS, BOS, PAD, reveal, args.eval_n, dev)
             print(f'  val reveal={reveal}: {metrics[str(reveal)]}', flush=True)
