@@ -1,12 +1,16 @@
 # TODO: tags <=> natural language
 
+**Status: on hold (2026-12-31).** In pilot 1 even Gemma 4 26B added or changed facts in 16 of 40 texts, so we are
+not training a 0.8B on its output for now. To pick this up again, start with "Changes for pilot 2" in section 6.
+
 Goal: one small model that does both directions:
 
 - `tags -> text`: `1girl, solo, red_scarf, snowing` -> "Snow falls around a girl in a red scarf."
 - `text -> tags`: "cute catgirl in the rain" -> `1girl, cat_ears, rain, ...`, using only our 11,424 tags.
 
 Plan: Gemma 4 26B writes text for tag sets we already have, then Qwen3.5 0.8B is fully fine-tuned on the
-pairs. Nothing here has been run yet. The prompts below are a first draft for the pilot to improve.
+pairs. Only a small pilot has been run (section 6): it is
+promising for one person, not ready for the full run.
 
 ## Main idea: choose the tags first, then write
 
@@ -90,7 +94,7 @@ Do in code whatever has one right answer. Gemma should only write.
     our own notes avoids the question.
 - [ ] Keep notes to one line, save as `data/tag_notes.json`, and hand-check the 200 most used.
 
-## 4. Writer prompt (v1, not run on Gemma yet)
+## 4. Writer prompt (v1, tested in pilot 1)
 
 Settings: thinking off for the first pilot. Google recommends temperature 1.0, top_p 0.95, top_k 64 for all
 uses; the gallery uses 0.4 to stay close to the tags. Try both. With thinking off, the 26B can still emit an
@@ -193,7 +197,7 @@ GOOD: Snow falls around a girl in a red scarf.
 - [ ] The author of blind captions found that low variety made the trained model break when a request was
       reworded. Consider writing ~10% of rows with a second model.
 
-## 5. Checker prompt (v1, not run yet)
+## 5. Checker prompt (v1, tested in pilot 1)
 
 A **separate** request with temperature 0. Do not say who wrote the text. Give it the same tags and notes.
 
@@ -239,6 +243,41 @@ how many it catches. If it misses many, use a different model as the checker.
 
 Go on when a hand-read sample of 200 fresh rows has: 95%+ rows with no added detail, 95%+ of tags really
 expressed, and casual rows that sound like something a person would type. The 95% is a suggested bar.
+
+### Pilot 1 results (2026-12-31)
+
+`G`-rated images only, Gemma 4 26B Q4 GGUF in llama.cpp, thinking off. 40 tag sets at temperature 0.4 and 1.0,
+then 40 **new** sets at 0.4 with a stricter prompt. "Bad" means that Claude, reading the texts, found an added
+or wrong fact. Nobody has checked those labels yet. Outputs are in `runs/nl_pilot/` (git-ignored).
+
+| | Bad texts |
+|---|---|
+| Temperature 0.4 | 16 / 40 |
+| Temperature 1.0 | about 21 / 40, with little extra variety |
+| 0.4, stricter prompt, new sets | 16 / 40, so more rules did not help |
+| Both 0.4 runs, several people | 13 / 15 |
+| Both 0.4 runs, one person or none | 19 / 65 |
+
+Checker: found 16/16 removed tags and 13/14 details planted by hand, but only **10 of the 32** real mistakes (a
+shorter version that lists only added details). Planted errors were too easy to be a fair test.
+
+A code rule that drops texts using "near", "by a", "holding", "sitting", "standing", "using" or "both" when no
+tag says so: with the checker, one-person texts go from 19/65 bad to **4/46** bad, and 4 good texts are lost.
+The rule was written after reading these same texts, so confirm it on new ones.
+
+Speed with another job on the GPU: about 33 texts written per minute, so 20k is roughly 10 hours before retries
+and checking.
+
+Changes for pilot 2:
+
+- [ ] Temperature 0.4, one person or none only. Add several people later, with a separate recipe.
+- [ ] Add the code rule above to the checks in section 5.
+- [ ] Merge overlapping tags in code before sending: `black hat` + `fur hat` became two hats, and `fedora` +
+      `white headwear` too.
+- [ ] Reject images with more named characters than people, and keep one tag per character variant.
+- [ ] Fix notes that add facts: `mahjong` -> "a set of mahjong tiles" became "holding" them.
+- [ ] Casual texts are accurate but stiff, and mostly ignore `VOICE`. Needs real hand-written examples.
+- [ ] Not tested yet: NSFW, thinking on, a different model as checker.
 
 ## 7. Full run
 
