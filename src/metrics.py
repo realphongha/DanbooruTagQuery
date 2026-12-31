@@ -112,7 +112,7 @@ def multilabel_metrics(probabilities, targets):
     return {
         "map": map_score,
         "macro_f1": best_f1,
-        "best_threshold": best_threshold,
+        "best_threshold": float(best_threshold),  # numpy scalars break torch.load(weights_only=True)
         "micro_f1": best_micro,
         "per_tag_ap": ap_dict,
     }

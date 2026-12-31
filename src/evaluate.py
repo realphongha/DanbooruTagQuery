@@ -33,9 +33,12 @@ def evaluate(checkpoint, config_override=None, cfg_path=None, tags_path=None):
             if hasattr(cfg, k):
                 setattr(cfg, k, v)
 
-    loader = make_loader(cfg.val_parquet, cfg, val_transforms(cfg.image_size), False)
-    N = len(loader.dataset)
+    # Label with the model's own vocabulary: data/tag_to_id.json may order tags differently.
     num_classes = len(tag_to_id)
+    if cfg.num_classes and num_classes != cfg.num_classes:
+        raise ValueError(f"Tag map has {num_classes} tags but the model outputs {cfg.num_classes}")
+    loader = make_loader(cfg.val_parquet, cfg, val_transforms(cfg.image_size), False, tag_to_id=tag_to_id)
+    N = len(loader.dataset)
     preds = np.empty((N, num_classes), dtype=np.float32)
     targets_np = np.empty((N, num_classes), dtype=np.float32)
     offset = 0

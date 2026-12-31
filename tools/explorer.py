@@ -22,7 +22,7 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 
-from src.model import ImageTagger
+from src.model import ImageTagger, has_per_tag_head
 from src.transforms import val_transforms
 
 # ── constants ───────────────────────────────────────────────────────────────
@@ -61,12 +61,13 @@ class ExplorerInference:
             parts = str(proj).split(":")
             if len(parts) == 2:
                 head_embed = int(parts[1])
+        weights = state.get("model_ema") or state.get("model")
         self.model = ImageTagger(
             self.model_name, self.num_classes,
             pretrained=False,
             head_embed_dim=head_embed,
+            per_tag_head=has_per_tag_head(weights),
         )
-        weights = state.get("model_ema") or state.get("model")
         self.model.load_state_dict(weights)
         self.model.to(self._device).eval()
 
@@ -142,7 +143,7 @@ class ExplorerInference:
                 query=queries, key=patch_tokens, value=patch_tokens,
                 need_weights=True, average_attn_weights=False,
             )
-            logits = self.model.head.classifier(tag_features).squeeze(-1)
+            logits = self.model.head.score(tag_features)
             scores = torch.sigmoid(logits).squeeze(0)
 
         self._last_scores = scores.cpu()

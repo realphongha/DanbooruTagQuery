@@ -7,7 +7,7 @@ from torch import nn
 
 class TagQueryHead(nn.Module):
 
-    def __init__(self, embed_dim, num_classes, num_heads=8, init_queries=None):
+    def __init__(self, embed_dim, num_classes, num_heads=8, init_queries=None, per_tag=False):
         super().__init__()
         if init_queries is None:
             self.tag_queries = nn.Parameter(
@@ -24,6 +24,17 @@ class TagQueryHead(nn.Module):
             batch_first=True,
         )
         self.classifier = nn.Linear(embed_dim, 1)
+        # Per-tag residual on the shared classifier. Zero init: starts out (and
+        # transfers from an old checkpoint) as exactly the shared-classifier model.
+        self.tag_weight = nn.Parameter(torch.zeros(num_classes, embed_dim)) if per_tag else None
+        self.tag_bias = nn.Parameter(torch.zeros(num_classes)) if per_tag else None
+
+    def score(self, tag_features):
+        """(B, num_classes, D) attended features -> (B, num_classes) logits."""
+        logits = self.classifier(tag_features).squeeze(-1)
+        if self.tag_weight is not None:
+            logits = logits + (tag_features * self.tag_weight).sum(-1) + self.tag_bias
+        return logits
 
     def forward(self, tokens):
         B = tokens.size(0)
@@ -34,8 +45,12 @@ class TagQueryHead(nn.Module):
             value=tokens,
             need_weights=False
         )
-        logits = self.classifier(tag_features)
-        return logits.squeeze(-1)
+        return self.score(tag_features)
+
+
+def has_per_tag_head(state_dict) -> bool:
+    """Whether saved ImageTagger weights need per_tag_head=True."""
+    return "head.tag_weight" in state_dict
 
 
 class Projector(nn.Module):
@@ -55,7 +70,7 @@ class Projector(nn.Module):
 
 
 class ImageTagger(nn.Module):
-    def __init__(self, model_name, num_classes, pretrained=True, tag_embeddings=None, head_embed_dim=None):
+    def __init__(self, model_name, num_classes, pretrained=True, tag_embeddings=None, head_embed_dim=None, per_tag_head=False):
         super().__init__()
         self.backbone = timm.create_model(
             model_name, pretrained=pretrained, num_classes=0
@@ -67,7 +82,7 @@ class ImageTagger(nn.Module):
             self.projector = Projector(backbone_dim, head_embed_dim)
         else:
             self.projector = None
-        self.head = TagQueryHead(head_embed_dim, num_classes, init_queries=tag_embeddings)
+        self.head = TagQueryHead(head_embed_dim, num_classes, init_queries=tag_embeddings, per_tag=per_tag_head)
 
     def forward(self, images):
         tokens = self.backbone.forward_features(images)
@@ -161,6 +176,12 @@ def transfer_weights(
             query_count = 0
     else:
         query_count = 0
+
+    for name in ("tag_weight", "tag_bias"):
+        dst, src = getattr(model.head, name), old_state.get(f"head.{name}")
+        if dst is not None and src is not None and src.shape[1:] == dst.shape[1:]:
+            with torch.no_grad():
+                dst[new_idx_t.to(dst.device)] = src[old_idx_t].to(dst.device, dtype=dst.dtype)
 
     projector_loaded = getattr(model, "projector", None) is not None
     if verbose:

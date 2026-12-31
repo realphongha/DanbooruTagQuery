@@ -7,7 +7,7 @@ from .utils import load_json
 
 class DanbooruDataset(Dataset):
     def __init__(self, parquet_path, tag_to_id_path, transform=None):
-        self.frame = pd.read_parquet(parquet_path); self.tag_to_id = load_json(tag_to_id_path); self.transform = transform
+        self.frame = pd.read_parquet(parquet_path); self.tag_to_id = tag_to_id_path if isinstance(tag_to_id_path, dict) else load_json(tag_to_id_path); self.transform = transform
         if "image_path" not in self.frame: raise ValueError(f"{parquet_path} has no image_path column; run src.download_images first")
         exists = self.frame["image_path"].apply(os.path.isfile)
         n_dropped = (~exists).sum()
@@ -25,8 +25,9 @@ class DanbooruDataset(Dataset):
         labels.scatter_(0, ids, 1.0)
         return {"image": image, "labels": labels}
 
-def make_loader(parquet_path, config, transform, shuffle):
-    dataset = DanbooruDataset(parquet_path, config.tag_to_id, transform)
+def make_loader(parquet_path, config, transform, shuffle, tag_to_id=None):
+    """tag_to_id: label mapping to use instead of the config.tag_to_id file."""
+    dataset = DanbooruDataset(parquet_path, tag_to_id or config.tag_to_id, transform)
     sampler = None
     if torch.distributed.is_initialized():
         sampler = DistributedSampler(dataset, shuffle=shuffle)

@@ -12,7 +12,7 @@ import torch
 from torchvision.transforms import Compose
 
 from .config import TrainConfig
-from .model import ImageTagger
+from .model import ImageTagger, has_per_tag_head
 from .transforms import val_transforms
 
 
@@ -39,7 +39,18 @@ def is_onnx(path: str | Path) -> bool:
     return False
 
 
+def _load_pt(checkpoint: str | Path) -> dict | None:
+    """State of a .pt checkpoint (memory-mapped), or None for a model directory."""
+    p = Path(checkpoint)
+    if p.is_dir() or is_onnx(p):
+        return None
+    return torch.load(p, map_location="cpu", mmap=True, weights_only=False)
+
+
 def load_tag_to_id(checkpoint: str) -> dict[str, int]:
+    state = _load_pt(checkpoint)
+    if state is not None:
+        return state["tag_to_id"]
     model_dir = _resolve_model_dir(Path(checkpoint))
     sidecar = model_dir / "tag_to_id.json"
     if sidecar.exists():
@@ -48,6 +59,14 @@ def load_tag_to_id(checkpoint: str) -> dict[str, int]:
 
 
 def load_config(checkpoint: str) -> TrainConfig:
+    state = _load_pt(checkpoint)
+    if state is not None:
+        saved, cfg = state.get("config", {}), TrainConfig()
+        cfg.image_size = saved.get("image_size", cfg.image_size)
+        cfg.model_name = saved.get("model_name", cfg.model_name)
+        cfg.projector = saved.get("projector") or ""
+        cfg.num_classes = len(state["tag_to_id"])
+        return cfg
     model_dir = _resolve_model_dir(Path(checkpoint))
     sidecar = model_dir / "config.json"
     if sidecar.exists():
@@ -125,15 +144,16 @@ class Predictor:
             self._model = None
         else:
             self._device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-            state = torch.load(self.checkpoint, map_location="cpu", weights_only=False)
+            state = _load_pt(self.checkpoint)
+            weights = state.get("model_ema") or state.get("model")
             proj = self.config.projector_dims()
             model = ImageTagger(
                 self.config.model_name,
                 self.config.num_classes,
                 pretrained=False,
                 head_embed_dim=proj[1] if proj else None,
+                per_tag_head=has_per_tag_head(weights),
             )
-            weights = state.get("model_ema") or state.get("model")
             model.load_state_dict(weights)
             model.to(self._device).eval()
             self._model = model

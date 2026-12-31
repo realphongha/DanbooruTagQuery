@@ -24,7 +24,8 @@ layer for the student model if we want to keep the head the same as the teacher 
 
 # KD
 - KD should be simpler than transfer learning, logits distillation is enough:
-  loss = BCE(gt, student_logits) + kd_weight * KL(student_logits, teacher_logits)
+  loss = BCE(gt, student_logits) + kd_weight * BCE(sigmoid(teacher_logits), student_logits)
+  (was a softmax KL; tags are independent, so softmax was the wrong target)
   (--kd-weight passed alongside --teacher-path)
 - We can use .onnx or .pt for this, add --teacher-path to @src/train.py. For
   .pt the model must be in eval mode and frozen.

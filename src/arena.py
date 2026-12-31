@@ -20,7 +20,7 @@ from tqdm import tqdm
 
 from .config import TrainConfig
 from .metrics import multilabel_metrics, print_metrics
-from .model import ImageTagger
+from .model import ImageTagger, has_per_tag_head
 from .onnx_utils import Predictor
 from .transforms import val_transforms
 from .utils import load_json
@@ -81,6 +81,7 @@ class OursModel(BaseModel):
                 self._config.num_classes,
                 pretrained=False,
                 head_embed_dim=proj_dims[1] if proj_dims else None,
+                per_tag_head=has_per_tag_head(state["model_ema"]),
             )
             model.load_state_dict(state["model_ema"])
             model.eval()

@@ -8,7 +8,7 @@ import torch
 from PIL import Image
 from .config import TrainConfig
 from .dataset import DanbooruDataset
-from .model import ImageTagger
+from .model import ImageTagger, has_per_tag_head
 from .transforms import val_transforms
 
 
@@ -24,6 +24,7 @@ def visualize(checkpoint, output="runs/validation_examples.png", count=12):
     model = ImageTagger(
         config.model_name, config.num_classes, pretrained=False,
         head_embed_dim=proj_dims[1] if proj_dims else None,
+        per_tag_head=has_per_tag_head(state["model"]),
     )
     model.load_state_dict(state["model"])
     model.eval()

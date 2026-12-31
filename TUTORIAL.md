@@ -110,11 +110,12 @@ uv run python -m src.train --config src/configs/config_dinov3_l16_fromscratch_fu
 | Config | Purpose |
 |---|---|
 | `config_dinov3_l16_fromscratch_fulldata.py` | Reference: DINOv3 L/16 fine-tune (pretrained backbone, head from scratch; filename = no prior tagger checkpoint), full dataset (mirrors defaults) |
+| `config_dinov3_l16_recipe_v2_fulldata.py` | Untested candidate recipe for the next L/16 run, see [`TODO_TRAINING.md`](TODO_TRAINING.md) |
 | `config_dinov3_l16_to_b16_transfer.py` | Transfer: B/16 student reusing the trained L/16 head via a projector |
 | `config_dinov3_b16_kd.py` | Knowledge distillation: B/16 student trained against the frozen L/16 teacher |
 | `config_dinov3_l16_to_s16_transfer_kd_litedata.py` | Transfer + KD on lite data: S/16 student reusing L/16 head AND distilling from frozen L/16 teacher |
 
-CLI flags (`--epochs`, `--batch-size`, `--checkpoint`, `--teacher-path`, `--kd-weight`) override config file fields. Paths inside config files are relative to repo root.
+CLI flags (`--epochs`, `--batch-size`, `--checkpoint`, `--teacher-path`, `--kd-weight`) override config file fields; `--set KEY=VALUE` overrides any field. Paths inside config files are relative to repo root.
 
 **Vocab note:** transfer remaps vocabulary by tag name (different tag counts fine — matched tags transfer, student-only tags start random). KD aligns teacher logits to student vocab for tags teacher knows: student vocab must be a subset of teacher's (trained L/16 teacher covers 11,424 of 11,516 tags in `data/tag_to_id.json`). KD configs point `tag_to_id` at `data/tag_to_id_l16_teacher.json` (from checkpoint) or a lite vocab.
 
@@ -137,7 +138,7 @@ Projector participates in optimizer (separate param group), scheduler, and EMA. 
 
 ### Knowledge distillation
 
-Logits distillation from frozen teacher (`.pt` or ONNX dir). Loss per batch: `BCE(gt, student) + kd_weight * KL(log_softmax(student), log_softmax(teacher))` (softmax KL, temperature 1):
+Logits distillation from frozen teacher (`.pt` or ONNX dir). Loss per batch: `BCE(gt, student) + kd_weight * BCE(sigmoid(teacher), student)`. `--set kd_loss=softmax` restores the old softmax KL:
 
 ```bash
 uv run python -m src.train --config src/configs/config_dinov3_b16_kd.py
@@ -163,7 +164,7 @@ torchrun --standalone --nproc_per_node=4 \
 
 - `--batch-size` is **per-GPU**. Total effective batch = `batch-size × num-gpus`. Example: 4x4090 with `--batch-size 32` = 128 total.
 - `torch.compile` switches from `max-autotune` to `default` mode under DDP for faster warmup.
-- EMA lives on rank 0 only — gradients synced, weights identical across ranks.
+- Every rank keeps an EMA copy, so sharded validation evaluates EMA weights everywhere.
 - Validation loss reduced via `all_reduce`; predictions/targets gathered to rank 0 for metric computation.
 - **Resume requires same GPU count** — checkpoint stores `world_size` and rejects mismatch.
 - Single-GPU fallback: `uv run python -m src.train` (no `torchrun`).

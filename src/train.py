@@ -16,9 +16,9 @@ from tqdm import tqdm
 
 from .config import TrainConfig
 from .dataset import make_loader
-from .losses import build_loss, kd_logits_loss
+from .losses import build_kd_loss, build_loss
 from .metrics import multilabel_metrics, print_metrics
-from .model import ImageTagger, transfer_weights
+from .model import ImageTagger, has_per_tag_head, transfer_weights
 from .transforms import train_transforms, val_transforms
 from .utils import (
     device,
@@ -84,6 +84,43 @@ def _describe_model(model, config) -> list[str]:
     return lines
 
 
+def build_param_groups(model, config) -> list[dict]:
+    """Backbone / head / projector groups, each split in two if decay_norm_bias is off."""
+    groups = []
+    for module, mult in ((model.backbone, config.backbone_lr_mult), (model.head, config.head_lr_mult),
+                         (model.projector, config.proj_lr_mult)):
+        if module is None:
+            continue
+        lr = config.learning_rate * mult
+        if config.decay_norm_bias:
+            groups.append({"params": list(module.parameters()), "lr": lr})
+            continue
+        decay, no_decay = [], []
+        for name, p in module.named_parameters():
+            skip = p.ndim < 2 or name.endswith(("tag_queries", "_token", "_embed"))
+            (no_decay if skip else decay).append(p)
+        groups.append({"params": decay, "lr": lr})
+        if no_decay:
+            groups.append({"params": no_decay, "lr": lr, "weight_decay": 0.0})
+    return groups
+
+
+def apply_overrides(config, pairs) -> None:
+    """Apply --set key=value pairs, parsed by the type of each field's default."""
+    for pair in pairs:
+        key, sep, value = pair.partition("=")
+        if not sep or key not in TrainConfig.__dataclass_fields__:
+            raise ValueError(f"--set expects <TrainConfig field>=<value>, got {pair!r}")
+        kind = type(getattr(TrainConfig, key))
+        if kind is bool:
+            if value.lower() not in ("true", "false"):
+                raise ValueError(f"--set {key} expects true or false, got {value!r}")
+            value = value.lower() == "true"
+        else:
+            value = Path(value) if issubclass(kind, Path) else kind(value)
+        setattr(config, key, value)
+
+
 def load_config_module(path: str) -> TrainConfig:
     """Load an experiment config module that exports `config = TrainConfig(...)`."""
     p = Path(path).resolve()
@@ -98,6 +135,18 @@ def load_config_module(path: str) -> TrainConfig:
             f"Config module {path} must expose `config` as a TrainConfig instance, got {type(cfg).__name__}"
         )
     return cfg
+
+
+def _load_own_checkpoint(path) -> dict:
+    """Load one of our .pt files, memory-mapped when the format allows it.
+
+    weights_only=False because older checkpoints hold numpy scalars in `metrics`;
+    only pass checkpoints you trust.
+    """
+    try:
+        return torch.load(path, map_location="cpu", mmap=True, weights_only=False)
+    except (RuntimeError, OSError, ValueError):
+        return torch.load(path, map_location="cpu", weights_only=False)
 
 
 def _peek_head_embed_dim(state: dict, weights_key: str = "model_ema") -> int:
@@ -155,10 +204,7 @@ class _KdTeacher:
                 saved = json.loads(sidecar.read_text())
                 self._set_vocab_mapping(saved, tag_to_id)
         else:
-            try:
-                state = torch.load(path, map_location="cpu", mmap=True)  # weights_only=True (safe: our ckpts)
-            except (RuntimeError, OSError, ValueError, TypeError):
-                state = torch.load(path, map_location="cpu", weights_only=False)
+            state = _load_own_checkpoint(path)
             saved = state.get("tag_to_id", {})
             self._set_vocab_mapping(saved, tag_to_id)
             tcfg = state.get("config", {})
@@ -173,10 +219,11 @@ class _KdTeacher:
                     head_embed = int(parts[1])
                 else:
                     raise RuntimeError(f"Invalid teacher projector field: {proj!r}")
-            teacher = ImageTagger(tname, len(saved), pretrained=False, head_embed_dim=head_embed)
             weights = state.get("model_ema") or state.get("model")
             if weights is None:
                 raise RuntimeError(f"Teacher checkpoint has neither 'model_ema' nor 'model': {path}")
+            teacher = ImageTagger(tname, len(saved), pretrained=False, head_embed_dim=head_embed,
+                                  per_tag_head=has_per_tag_head(weights))
             teacher.load_state_dict(weights)
             teacher.to(dev).eval()
             for p in teacher.parameters():
@@ -242,6 +289,10 @@ def run(config):
                     f"{len(new_set - old_set)} tags in current config. "
                     f"Use --checkpoint (weight transfer) instead of --resume for vocabulary changes."
                 )
+            raise RuntimeError(
+                "Checkpoint has the same tags in a different order; resuming would scramble labels. "
+                "Restore the original tag_to_id.json, or use --checkpoint, which remaps by tag name."
+            )
         # Verify model architecture matches
         saved_cfg = ckpt.get("config", {})
         for key in ("model_name",):
@@ -322,10 +373,7 @@ def run(config):
     transfer_state = None
     head_embed = None
     if config.checkpoint and config._resume_ckpt is None:
-        try:
-            transfer_state = torch.load(config.checkpoint, map_location="cpu", mmap=True)
-        except (RuntimeError, OSError, ValueError):
-            transfer_state = torch.load(config.checkpoint, map_location="cpu")
+        transfer_state = _load_own_checkpoint(config.checkpoint)
         head_embed = _peek_head_embed_dim(transfer_state)
     elif config.projector_dims():
         head_embed = config.projector_dims()[1]
@@ -335,6 +383,7 @@ def run(config):
         config.num_classes,
         tag_embeddings=tag_embeddings,
         head_embed_dim=head_embed,
+        per_tag_head=config.per_tag_head,
     ).to(dev)
 
     if transfer_state is not None:
@@ -364,12 +413,11 @@ def run(config):
             print(line)
         # print(model)
 
-    if is_main:
-        # EMA lives only on rank 0.  Gradients are synced by DDP so model
-        # weights are identical across ranks — rank 0's EMA is correct for all.
-        ema = EMA(model, config.ema_decay)
-        if config._resume_ckpt is not None and "model_ema" in config._resume_ckpt:
-            ema.shadow = {k: v.to(dev) for k, v in config._resume_ckpt["model_ema"].items()}
+    # Every rank keeps an EMA: validation is sharded, so each rank must evaluate
+    # the EMA weights. DDP keeps weights identical, so the copies stay in sync.
+    ema = EMA(model, config.ema_decay)
+    if config._resume_ckpt is not None and "model_ema" in config._resume_ckpt:
+        ema.shadow = {k: v.to(dev) for k, v in config._resume_ckpt["model_ema"].items()}
 
     if dev.type == "cuda":
         compile_mode = "default" if distributed else "max-autotune"
@@ -394,20 +442,12 @@ def run(config):
     loss_fn = build_loss()
 
     raw = model.module if distributed else model
-    backbone_params = raw.backbone.parameters()
-    head_params = raw.head.parameters()
-    param_groups = [
-        {"params": backbone_params, "lr": config.learning_rate * config.backbone_lr_mult},
-        {"params": head_params, "lr": config.learning_rate * config.head_lr_mult},
-    ]
-    if raw.projector is not None:
-        param_groups.append(
-            {"params": raw.projector.parameters(), "lr": config.learning_rate * config.proj_lr_mult}
-        )
+    param_groups = build_param_groups(raw, config)
+    opt_kwargs = dict(lr=config.learning_rate, weight_decay=config.weight_decay, eps=config.adam_eps)
     try:
-        optimizer = AdamW(param_groups, lr=config.learning_rate, weight_decay=config.weight_decay, fused=True)
+        optimizer = AdamW(param_groups, fused=True, **opt_kwargs)
     except TypeError:
-        optimizer = AdamW(param_groups, lr=config.learning_rate, weight_decay=config.weight_decay)
+        optimizer = AdamW(param_groups, **opt_kwargs)
 
     steps = config.epochs * len(train); warmup = config.warmup_epochs * len(train)
     scheduler = LambdaLR(optimizer, lambda step: (step + 1) / max(1, warmup) if step < warmup else 0.5 * (1 + math.cos(math.pi * (step - warmup) / max(1, steps - warmup))))
@@ -424,12 +464,13 @@ def run(config):
 
     amp = dev.type == "cuda"; ctx = torch.autocast(device_type=dev.type, dtype=torch.bfloat16) if amp else nullcontext()
 
+    kd_loss_fn = build_kd_loss(config.kd_loss)
     teacher = None
     if config.teacher_path:
         if config.kd_weight > 0:
             teacher = _KdTeacher(config.teacher_path, tag_to_id, dev, is_main=is_main)
             if is_main:
-                print(f"  [KD] kd_weight={config.kd_weight}")
+                print(f"  [KD] kd_weight={config.kd_weight} kd_loss={config.kd_loss}")
         elif is_main:
             print(f"  [KD] teacher_path set but kd_weight=0 — teacher NOT loaded; remove teacher_path to fully disable KD")
 
@@ -449,19 +490,19 @@ def run(config):
                 loss = loss_fn(student_logits, batch["labels"].to(dev, non_blocking=True))
                 if teacher is not None:
                     teacher_logits = teacher.logits(batch["image"].to(dev, non_blocking=True))
-                    loss = loss + config.kd_weight * kd_logits_loss(
+                    loss = loss + config.kd_weight * kd_loss_fn(
                         student_logits, teacher_logits, teacher_slice=teacher.student_slice
                     )
-            loss.backward(); optimizer.step(); scheduler.step(); total += loss.item()
-            if is_main:
-                raw = model.module if distributed else model
-                ema.update(raw)
+            loss.backward()
+            if config.grad_clip > 0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), config.grad_clip)
+            optimizer.step(); scheduler.step(); total += loss.item()
+            ema.update(model.module if distributed else model)
         should_val = (epoch + 1) % config.val_interval == 0 or epoch == config.epochs - 1
 
         if should_val:
             raw = model.module if distributed else model
-            if is_main:
-                ema.apply(raw)
+            ema.apply(raw)
             model.eval(); val_loss_sum = 0.0; val_loss_cnt = 0
             all_preds = []; all_targets = []
             with torch.no_grad():
@@ -473,8 +514,7 @@ def run(config):
                     if config.compute_multilabel_metrics:
                         all_preds.append(torch.sigmoid(logits).float().cpu())
                         all_targets.append(batch["labels"].cpu())
-            if is_main:
-                ema.restore(raw)
+            ema.restore(raw)
 
             # gather loss across GPUs (weighted by batch size, handles uneven last batch)
             if distributed:
@@ -558,8 +598,12 @@ if __name__ == "__main__":
                         help="Teacher checkpoint (.pt) or ONNX dir for logits distillation (overrides config.teacher_path)")
     parser.add_argument("--kd-weight", type=float, default=None,
                         help="KD loss weight, default 0.5 (requires a teacher source)")
+    parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                        help="Override any TrainConfig field, e.g. --set adam_eps=1e-10 (repeatable)")
     args = parser.parse_args()
 
+    if args.resume and args.set:
+        parser.error("--resume and --set are mutually exclusive (checkpoint config is authoritative)")
     if args.resume and args.checkpoint:
         parser.error("--resume and --checkpoint are mutually exclusive")
     if args.resume and (args.epochs is not None or args.batch_size is not None):
@@ -586,6 +630,8 @@ if __name__ == "__main__":
                 if ann == Path:
                     val = Path(val)
                 setattr(config, field, val)
+        if "kd_loss" not in ckpt_cfg:
+            config.kd_loss = "softmax"  # run started before kd_sigmoid_loss existed
         config.no_wandb = args.no_wandb
         if args.teacher_path:
             config.teacher_path = args.teacher_path
@@ -606,6 +652,7 @@ if __name__ == "__main__":
             config.teacher_path = args.teacher_path
         if args.kd_weight is not None:
             config.kd_weight = args.kd_weight
+        apply_overrides(config, args.set)
         config._resume_ckpt = None
         config._resume_path = None
     config._wandb_run_id = args.wandb_run_id

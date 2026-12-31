@@ -12,7 +12,7 @@ from pathlib import Path
 import torch
 
 from .config import TrainConfig
-from .model import ImageTagger
+from .model import ImageTagger, has_per_tag_head
 
 # ── tag category lookup ───────────────────────────────────────────────────
 
@@ -170,6 +170,7 @@ def convert(
         config.num_classes,
         pretrained=False,
         head_embed_dim=head_embed,
+        per_tag_head=has_per_tag_head(weights),
     )
     model.load_state_dict(weights)
     model.eval()
