@@ -1,3 +1,5 @@
 - [ ] Care more about the data (de-duplication, remove noise, etc.). Current data cleaning pipeline is too basic?
 - [ ] Try KD + Transfer Learning from L16 => B16/S16 models.
 - [ ] Another self-attention block for the head => more semantic for the tags.
+- [ ] Next tagger training run: see [TODO_TRAINING.md](TODO_TRAINING.md).
+- [ ] Tag post-processing (`clean`, `merge`, reranking): see [TODO_POSTPROCESSING.md](TODO_POSTPROCESSING.md).
