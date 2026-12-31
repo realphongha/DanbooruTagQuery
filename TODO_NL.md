@@ -1,7 +1,68 @@
 # TODO: tags <=> natural language
 
-**Status: on hold (2026-12-31).** In pilot 1 even Gemma 4 26B added or changed facts in 16 of 40 texts, so we are
-not training a 0.8B on its output for now. To pick this up again, start with "Changes for pilot 2" in section 6.
+**Status (2026-12-31): go, with the simple plan below.** The output is a draft that a person edits, so small
+mistakes are fine. Everything after the simple plan is background: use its prompt (section 4), skip the rest.
+
+## Simple plan: one script (~150 lines), then train
+
+**Files to copy to the training box** (git-ignored, so `git pull` does not bring them):
+`data/danbooru2025_mini150k_train.parquet` (35 MB) and `data/tag_to_id.json`.
+
+**Gemma server** (what the pilot used; needs a llama.cpp recent enough for Gemma 4):
+
+```bash
+llama-server -m gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf --host 127.0.0.1 --port 18345 \
+  -ngl 99 -c 16384 -np 4 --jinja      # model: unsloth/gemma-4-26B-A4B-it-qat-GGUF
+```
+
+Request settings: temperature 0.4, top_p 0.95, top_k 64, `response_format: {"type": "json_object"}`,
+`chat_template_kwargs: {"enable_thinking": false}`, 4 requests at a time.
+
+**Script `tools/build_nl_pairs.py`:**
+
+1. [ ] Keep images with exactly one of `1girl`, `1boy`, `1other`, `no_humans`, no other count tag, and at most
+       one character. Groups were wrong in 13 of 15 pilot texts.
+2. [ ] Age filter (do not skip): drop `oppai_loli`, `onee-loli`, `onee-shota` at every rating. Drop `q`/`e` rows
+       with `child`, `aged_down`, `baby`, `teenage`, `kindergarten_uniform`, any school tag (`*school*`,
+       `*serafuku*`, `classroom`, `teacher_and_student`), or a character who is a minor in canon.
+3. [ ] Pick a style (casual 35%, short 25%, medium 25%, long 15%) and that many random tags: 1-3, 3-7, 8-15,
+       16-32. Always keep the count tag and the character. Skip `solo`. Skip a tag when a longer picked tag
+       ends with it (`scarf` with `red_scarf`).
+4. [ ] Ask Gemma with the system prompt, message format and starter examples in section 4.
+5. [ ] Drop the text if the JSON is broken or the word rule below hits. No checker model.
+6. [ ] Append to `data/nl_pairs.jsonl` with the image id, so a stopped run can continue.
+7. [ ] Write two training rows per text, in the format of section 8. The answer tags are the tags sent minus
+       `unused`, plus `solo` and the skipped shorter tags.
+
+```python
+# word in the text -> it is fine only if a tag matches this
+RULE = {
+    r"\b(near|nearby|beside|next to)\b": r"near",
+    r"\bby an? \w+": None,
+    r"\b(holding|holds)\b": r"hold|smoking|cigarette",
+    r"\b(sits|sitting)\b": r"sit",
+    r"\b(stands|standing)\b": r"stand|tachi-e",
+    r"\b(using|uses)\b": r"using",
+    r"\b(both|all (four|three)|they (are|have))\b": None,
+}
+
+def bad(text, tags):
+    tags = " | ".join(tags)
+    return any(re.search(w, text, re.I) and not (ok and re.search(ok, tags)) for w, ok in RULE.items())
+```
+
+In the pilot this rule alone took one-person texts from 19/65 wrong to 6/52. Expect a bit worse on new texts:
+the rule was written after reading those.
+
+**Run:**
+
+- [ ] Make 100, including NSFW, and read them. NSFW was never tested: look for refusals and softened wording.
+      Tag notes and tag groups are also left out here, but the pilot had them, so look for misread tags
+      (`cowboy_shot`, `one_eye_closed`). If those are bad, add ~50 hand-written notes, not a system.
+- [ ] Make 5,000 (about 2.5 hours at the pilot's 33 texts per minute). That gives 10,000 training rows.
+- [ ] Fully fine-tune Qwen3.5 0.8B for 2-3 epochs (section 8). Hold out 200 images for validation.
+- [ ] Try it on ~20 requests typed by a person. Good enough to edit: ship it. Promising: make 20,000. Bad: use
+      Gemma directly in the app.
 
 Goal: one small model that does both directions:
 
@@ -9,8 +70,9 @@ Goal: one small model that does both directions:
 - `text -> tags`: "cute catgirl in the rain" -> `1girl, cat_ears, rain, ...`, using only our 11,424 tags.
 
 Plan: Gemma 4 26B writes text for tag sets we already have, then Qwen3.5 0.8B is fully fine-tuned on the
-pairs. Only a small pilot has been run (section 6): it is
-promising for one person, not ready for the full run.
+pairs. Only a small pilot has been run (section 6).
+
+# Background: the full plan
 
 ## Main idea: choose the tags first, then write
 

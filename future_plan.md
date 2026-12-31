@@ -3,4 +3,4 @@
 - [ ] Another self-attention block for the head => more semantic for the tags.
 - [ ] Next tagger training run: see [TODO_TRAINING.md](TODO_TRAINING.md).
 - [ ] Tag post-processing (`clean`, `merge`, reranking): see [TODO_POSTPROCESSING.md](TODO_POSTPROCESSING.md).
-- [ ] (On hold) Tags <=> natural language with Gemma 4 26B and Qwen3.5 0.8B: see [TODO_NL.md](TODO_NL.md).
+- [ ] Tags <=> natural language with Gemma 4 26B and Qwen3.5 0.8B: see [TODO_NL.md](TODO_NL.md).
